@@ -28,6 +28,12 @@ use zakuro_gpu::{layout, top_aspect_scale};
 use crate::menus::{Action, RoomView};
 use crate::settings::{Screens, Settings, TopShape};
 
+#[path = "coop_pk6.rs"]
+mod pk6;
+#[path = "coop_social.rs"]
+mod social;
+pub use social::{draw_social_overlay, CoopAction, RequestKind};
+
 const LAN_DISCOVERY_PORT: u16 = 24874;
 const LAN_MAGIC: &str = "BLUEORB_LAN_V1";
 const PRESENCE_SEND_INTERVAL: Duration = Duration::from_millis(50);
@@ -298,6 +304,7 @@ pub struct CoopRuntime {
     lan_recv_tried: bool,
     last_lan_beacon: Instant,
     started_at: Instant,
+    pub(crate) social: social::SocialState,
 }
 
 impl CoopRuntime {
@@ -344,6 +351,7 @@ impl CoopRuntime {
             lan_recv_tried: false,
             last_lan_beacon: now - Duration::from_secs(5),
             started_at: now,
+            social: social::SocialState::new(),
         }
     }
 
@@ -368,6 +376,7 @@ impl CoopRuntime {
         self.battle_double_applied = false;
         self.leader_in_battle = false;
         self.status_banner = None;
+        self.social.reset_game();
     }
 
     pub fn tutorial_unlocked(&self, settings: &Settings) -> bool {
@@ -443,6 +452,7 @@ impl CoopRuntime {
         if let Some(conn) = room {
             self.leader_mac = conn.leader();
             self.local_is_leader = conn.is_leader();
+            let mut social_events = Vec::new();
             for (from, event) in conn.drain_coop() {
                 match event {
                     CoopEvent::ZoneWarp { zone_id, x, y, z, .. } => {
@@ -450,6 +460,7 @@ impl CoopRuntime {
                         if from_leader
                             && !self.local_is_leader
                             && settings.coop_follow_leader
+                            && settings.coop_mode
                             && (1..536).contains(&zone_id)
                         {
                             self.pending_warp = Some(PendingWarp {
@@ -474,7 +485,7 @@ impl CoopRuntime {
                             self.set_banner(format!(
                                 "Chef entered a {kind} Battle (Zone {zone_id})!"
                             ));
-                            if !self.local_is_leader && settings.coop_follow_leader {
+                            if !self.local_is_leader && settings.coop_follow_leader && settings.coop_mode {
                                 if let Some(remote) = self.smoothed.get(&from) {
                                     if self
                                         .last_sample
@@ -506,7 +517,11 @@ impl CoopRuntime {
                     CoopEvent::PartySync { party_count, mons } => {
                         self.peer_parties.insert(from, (party_count, mons));
                     }
+                    other => social_events.push((from, other)),
                 }
+            }
+            for (from, event) in social_events {
+                self.handle_social_event(from, event, conn);
             }
         } else {
             self.leader_mac = None;
@@ -629,10 +644,16 @@ impl CoopRuntime {
                 }
             }
 
+            // Social Co-op (requests, trades, partner ally in Co-op Double Battles)
+            let recent_scripted_social =
+                world.in_cutscene || self.last_cutscene_ended_at.elapsed() < SOLO_SCRIPTED_BATTLE_WINDOW;
+            self.social_frame(memory, room, settings, Some(world), recent_scripted_social);
+
             // Battle transition & Solo/Scripted-Battle-Safe 2v2 Double Battle upgrade
             if !world.presence.in_battle {
                 self.battle_double_applied = false;
             } else if unlocked
+                && settings.coop_mode
                 && settings.coop_double_battle
                 && room.is_some()
                 && !self.battle_double_applied
@@ -714,6 +735,7 @@ impl CoopRuntime {
                 self.native_npc_peer = None;
             }
         } else {
+            self.social_frame(memory, room, settings, None, false);
             restore_hijacked_npc(memory, &mut self.hijacked_npc);
             self.native_npc_peer = None;
             if let (Some(conn), true) = (room, self.last_sample.is_none()) {
@@ -2016,6 +2038,8 @@ pub fn draw_multiplayer_window(
                 .show(ui, |ui| {
                     ui.label(RichText::new("Co-op Campaign Settings").size(13.0).strong());
                     ui.add_space(4.0);
+                    ui.checkbox(&mut settings.coop_mode, "Mode Coop (combats doubles à deux : votre Pokémon + celui du partenaire)");
+                    ui.checkbox(&mut settings.coop_social_panel, "Afficher le panneau Multijoueur à côté du jeu (combats, échanges, mode Coop)");
                     ui.checkbox(&mut settings.coop_enabled, "Show other players live in the 3D overworld");
                     ui.checkbox(&mut settings.coop_follow_leader, "Auto-TP guests when the Chef changes zone");
                     ui.checkbox(&mut settings.coop_sync_cutscenes, "Sync cutscenes (wait for all players with a notice before warping)");
@@ -2322,6 +2346,15 @@ fn read_party_summary(mem: &mut Memory, data_mgr: u32) -> (Option<u32>, u8, Vec<
         return (None, 0, Vec::new());
     };
     let count = read_u8(mem, team_ptr.wrapping_add(0x18)).unwrap_or(0).min(6);
+    // the Pokémon's own data (PK6) is the reliable source of level and HP in this build
+    let from_pk6: Vec<PartyMonSummary> = social::read_party_slots(mem, team_ptr)
+        .iter()
+        .filter(|s| !s.info.is_egg)
+        .map(|s| PartyMonSummary { level: s.info.level, hp: s.info.hp, max_hp: s.info.max_hp })
+        .collect();
+    if !from_pk6.is_empty() {
+        return (Some(team_ptr), count.max(from_pk6.len() as u8), from_pk6);
+    }
     let mut mons = Vec::with_capacity(count as usize);
     for slot in 0..count as u32 {
         let Some(param) = read_u32(mem, team_ptr.wrapping_add(slot * 4)).filter(|&p| is_heap_ptr(p)) else {
@@ -2458,50 +2491,25 @@ fn try_upgrade_battle_to_double(
     healthy_party_count: u8,
     recent_scripted_event: bool,
 ) -> bool {
-    let mut candidates = [0u32; 2];
-    candidates[0] = read_u32(mem, ORAS_BATTLE_MAIN_PROCESS.wrapping_add(0x38)).unwrap_or(0);
-    if let Some(mgr) = read_u32(mem, ORAS_BATTLE_MAIN_PROCESS.wrapping_add(0x3C)).filter(|&p| is_heap_ptr(p)) {
-        candidates[1] = read_u32(mem, mgr.wrapping_add(0x10)).unwrap_or(0);
+    match social::eligible_battle_cfg(mem, local_team_ptr, healthy_party_count, recent_scripted_event) {
+        Some(cfg) => {
+            apply_double_battle_format(mem, cfg);
+            true
+        }
+        None => false,
     }
+}
 
-    for cfg in candidates {
-        if !is_heap_ptr(cfg) {
-            continue;
-        }
-        if read_u32(mem, cfg.wrapping_add(0x4C)) != Some(local_team_ptr) {
-            continue;
-        }
-        let Some(opp_team) = read_u32(mem, cfg.wrapping_add(0x50)).filter(|&p| is_heap_ptr(p)) else {
-            continue;
-        };
-        let is_against_trainer = read_u8(mem, cfg.wrapping_add(0x00)).unwrap_or(0) != 0;
-        let Some(fmt) = read_u8(mem, cfg.wrapping_add(0x01)) else { continue };
-        let opp_count = read_u8(mem, opp_team.wrapping_add(0x18)).unwrap_or(0);
-        let has_native_ally_or_multi = read_u32(mem, cfg.wrapping_add(0x54)).is_some_and(is_heap_ptr)
-            || read_u32(mem, cfg.wrapping_add(0x58)).is_some_and(is_heap_ptr);
-        let is_sky_battle = read_u8(mem, cfg.wrapping_add(0xB0)).unwrap_or(0) != 0;
-        let is_capture_forced = read_u8(mem, cfg.wrapping_add(0xB2)).unwrap_or(0) != 0;
-        let no_money = read_u8(mem, cfg.wrapping_add(0xB3)).unwrap_or(0) != 0;
-
-        if !should_upgrade_battle_to_double(
-            healthy_party_count,
-            fmt,
-            is_against_trainer,
-            opp_count,
-            is_sky_battle,
-            is_capture_forced,
-            no_money,
-            has_native_ally_or_multi,
-            recent_scripted_event,
-        ) {
-            continue;
-        }
-
-        if !mem.is_writable(cfg.wrapping_add(0x01), 1) {
-            continue;
-        }
-
-        // Duplicate wild encounter foe slot 0 -> slot 1 only for standard non-scripted wild battles
+/// Switches an eligible battle setup to `Format::kDouble`, duplicating the lone wild foe so a
+/// standard wild encounter becomes a 2v2.
+fn apply_double_battle_format(mem: &mut Memory, cfg: u32) {
+    let is_against_trainer = read_u8(mem, cfg).unwrap_or(0) != 0;
+    let Some(opp_team) = read_u32(mem, cfg.wrapping_add(0x50)).filter(|&p| is_heap_ptr(p)) else {
+        return;
+    };
+    let opp_count = read_u8(mem, opp_team.wrapping_add(0x18)).unwrap_or(0);
+    // Duplicate wild encounter foe slot 0 -> slot 1 only for standard non-scripted wild battles
+    {
         if !is_against_trainer && opp_count == 1 {
             if let (Some(mon0), Some(mon1)) = (
                 read_u32(mem, opp_team).filter(|&p| is_heap_ptr(p)),
@@ -2531,11 +2539,10 @@ fn try_upgrade_battle_to_double(
             }
         }
 
-        mem.write_bytes(cfg.wrapping_add(0x01), &[1u8]);
-        return true;
+        if mem.is_writable(cfg.wrapping_add(0x01), 1) {
+            mem.write_bytes(cfg.wrapping_add(0x01), &[1u8]);
+        }
     }
-
-    false
 }
 
 fn read_mtx34(mem: &mut Memory, vaddr: u32) -> Option<[[f32; 4]; 3]> {
@@ -2676,23 +2683,30 @@ fn validate_gm_slot_mode(mem: &mut Memory, slot_addr: u32, strict: bool) -> Opti
     if !is_heap_ptr(data_mgr) || !is_heap_ptr(map_mgr) {
         return None;
     }
-    let zone_a = read_u16(mem, data_mgr.wrapping_add(0x124))?;
-    let zone_b = read_u32(mem, map_mgr.wrapping_add(0xF0))? as u16;
-    if zone_a >= 2048 {
+    // the real DataManager owns the party: a heap pointer to a team of at most 6 with a real first slot
+    let team = read_u32(mem, data_mgr.wrapping_add(0x14)).filter(|&p| is_heap_ptr(p))?;
+    let count = read_u8(mem, team.wrapping_add(0x18))?;
+    if count > 6 || (count > 0 && !read_u32(mem, team).is_some_and(is_heap_ptr)) {
         return None;
     }
-    if zone_a != zone_b {
-        if strict {
-            return None;
-        }
-        if zone_a == 0 {
-            if (1..2048).contains(&zone_b) {
-                return Some((gm, data_mgr, map_mgr, zone_b));
-            }
-            return None;
-        }
+    let zone_a = read_u16(mem, data_mgr.wrapping_add(0x124))?;
+    let zone_b = read_u32(mem, map_mgr.wrapping_add(0xF0))? as u16;
+    // zone 0 is what a random heap header reads as: a real GameManager always sits in a real zone
+    let valid = |z: u16| (1..2048).contains(&z);
+    if zone_a == zone_b {
+        return valid(zone_a).then_some((gm, data_mgr, map_mgr, zone_a));
     }
-    Some((gm, data_mgr, map_mgr, zone_a))
+    if strict {
+        return None;
+    }
+    // while a map loads one of the two is still 0
+    if zone_a == 0 && valid(zone_b) {
+        return Some((gm, data_mgr, map_mgr, zone_b));
+    }
+    if zone_b == 0 && valid(zone_a) {
+        return Some((gm, data_mgr, map_mgr, zone_a));
+    }
+    None
 }
 
 fn sample_oras_world(

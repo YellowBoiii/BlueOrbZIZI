@@ -62,7 +62,13 @@ pub fn extract_rom(
     }
 
     let crypto_flags = ncch_hdr[0x188 + 7];
-    if (crypto_flags & 0x04) == 0 {
+    // some tools decrypt the contents but leave the flags: trust an ExeFS that reads in clear
+    let exefs_plain = {
+        let exefs_at = ncch_offset + read_u32_le(&ncch_hdr, 0x1A0) as u64 * 0x200;
+        let mut magic = [0u8; 6];
+        f.seek(SeekFrom::Start(exefs_at)).is_ok() && f.read_exact(&mut magic).is_ok() && &magic == b".code\0"
+    };
+    if (crypto_flags & 0x04) == 0 && !exefs_plain {
         return Err(format!(
             "Cette ROM 3DS est chiffrée (NCCH Flags[7]=0x{:02X}). Décryptez-la d'abord (NoCrypto=0x04 attendu).",
             crypto_flags

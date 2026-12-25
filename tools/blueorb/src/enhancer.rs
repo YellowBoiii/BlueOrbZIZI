@@ -10,6 +10,8 @@ use std::path::Path;
 
 const LAUNCHER_BG_JPG: &[u8] = include_bytes!("launcher_bg.jpg");
 const ZAKURO_COOP_RS: &str = include_str!("zakuro_coop.rs");
+const ZAKURO_COOP_PK6_RS: &str = include_str!("zakuro_coop_pk6.rs");
+const ZAKURO_COOP_SOCIAL_RS: &str = include_str!("zakuro_coop_social.rs");
 const ZAKURO_UPDATER_RS: &str = include_str!("zakuro_updater.rs");
 const ZAKURO_PREPARE_RS: &str = include_str!("zakuro_prepare.rs");
 const ZAKURO_DISCORD_RS: &str = include_str!("zakuro_discord.rs");
@@ -34,7 +36,7 @@ fn read_lf(path: &Path) -> Result<String, String> {
 
 /// Version des patchs BlueOrb. Incrémenter cette valeur force le re-clonage
 /// du SDK lors de la prochaine reconstruction (utile après un correctif de patch).
-pub const BLUEORB_PATCH_VERSION: u32 = 24;
+pub const BLUEORB_PATCH_VERSION: u32 = 26;
 
 pub fn apply_sdk_enhancements(recomp_repo: &Path, zakuro_repo: &Path) -> Result<(), String> {
     patch_recomp_incremental(recomp_repo)?;
@@ -231,7 +233,7 @@ fn patch_zakuro_core_coop_room(zakuro_repo: &Path) -> Result<(), String> {
         return Ok(());
     }
     let mut src = read_lf(&room_rs).map_err(|e| e.to_string())?;
-    if src.contains("BLUEORB_COOP_ROOM_V3") {
+    if src.contains("BLUEORB_COOP_ROOM_V4") {
         return Ok(());
     }
 
@@ -376,6 +378,28 @@ fn patch_zakuro_core_coop_room(zakuro_repo: &Path) -> Result<(), String> {
             "        assert_eq!(evs.len(), 1);\n        assert!(matches!(evs[0].1, CoopEvent::ZoneWarp { zone_id: 42, .. }));",
             "        assert_eq!(evs.len(), 1);\n        assert!(matches!(evs[0].1, CoopEvent::ZoneWarp { zone_id: 42, .. }));\n\n        alice.send_coop(CoopEvent::CutsceneState(true));\n        let mut cut_evs = Vec::new();\n        for _ in 0..200 {\n            cut_evs = bob.drain_coop();\n            if !cut_evs.is_empty() {\n                break;\n            }\n            std::thread::sleep(Duration::from_millis(5));\n        }\n        assert_eq!(cut_evs.len(), 1);\n        assert!(matches!(cut_evs[0].1, CoopEvent::CutsceneState(true)));",
         );
+    }
+
+    // Upgrade V3 -> V4: Social Co-op (Co-op Mode, battle/trade requests, direct trades, ally battles).
+    // Pokémon travel as validated plain Gen 6 data, identical in Alpha Sapphire and Omega Ruby.
+    if !src.contains("BLUEORB_COOP_ROOM_V4") {
+        src = src.replace(
+            "// BLUEORB_COOP_ROOM_V3",
+            "// BLUEORB_COOP_ROOM_V3\n// BLUEORB_COOP_ROOM_V4",
+        );
+        src = src.replace(
+            "    CutsceneState(bool),\n    PartySync { party_count: u8, mons: Vec<PartyMonSummary> },\n}",
+            "    CutsceneState(bool),\n    PartySync { party_count: u8, mons: Vec<PartyMonSummary> },\n    CoopMode(bool),\n    Request { to: Mac, id: u32, kind: u8 },\n    RequestReply { to: Mac, id: u32, kind: u8, accepted: bool },\n    RequestCancel { to: Mac, id: u32 },\n    TradeOffer { to: Mac, slot: u8, core: Vec<u8>, extra: Vec<u8> },\n    TradeConfirm { to: Mac, mine: u64, theirs: u64 },\n    TradeCancel { to: Mac },\n    AllyMon { core: Vec<u8>, extra: Vec<u8> },\n    AllyBattle { to: Mac, active: bool },\n}",
+        );
+        // older builds speak an older CoopEvent: the room refuses them with a clear message
+        src = src.replace("const VERSION: u32 = 1;", "const VERSION: u32 = 2;");
+        src = src.replace(
+            "Some(\"the room is for another version of Zakuro\".to_owned())",
+            "Some(\"the room is for another version of BlueOrb, update both players to the same build\".to_owned())",
+        );
+        if !src.contains("AllyBattle { to: Mac, active: bool }") || !src.contains("const VERSION: u32 = 2;") {
+            return Err("patch BLUEORB_COOP_ROOM_V4 : ancre introuvable dans room.rs".to_owned());
+        }
     }
 
     fs::write(&room_rs, src).map_err(|e| e.to_string())
@@ -1414,9 +1438,8 @@ impl Hotkeys {
             src = src.replace("/// the controller buttons the console's buttons are on", hotkeys_def);
         }
         if !src.contains("BLUEORB_NO_MULTI_V1") {
+            // BLUEORB_SOCIAL_V1: multiplayer is back, its hotkey stays in the list
             src = src.replace("// BLUEORB_HOTKEYS_V1", "// BLUEORB_HOTKEYS_V1\n// BLUEORB_NO_MULTI_V1");
-            src = src.replace("            (\"Multiplayer & Co-op\", &mut self.multiplayer),\n", "");
-            src = src.replace("[(&'static str, &mut KeyCode); 9]", "[(&'static str, &mut KeyCode); 8]");
         }
         if !src.contains("BLUEORB_ROM_MODS_V1") {
             src = src.replace(
@@ -1442,12 +1465,24 @@ impl Hotkeys {
                 "fn blueorb_default_ff_speed() -> u32 { 3 }\nfn blueorb_default_deadzone() -> f32 { 0.15 }\nfn blueorb_default_vibration() -> f32 { 0.8 }",
             );
         }
+        if !src.contains("coop_social_panel") {
+            src = src.replace(
+                "    pub coop_sync_cutscenes: bool,\n",
+                "    pub coop_sync_cutscenes: bool,\n    #[serde(default = \"blueorb_true\")]\n    pub coop_mode: bool,\n    #[serde(default = \"blueorb_true\")]\n    pub coop_social_panel: bool,\n",
+            );
+            src = src.replace(
+                "            coop_sync_cutscenes: true,\n",
+                "            coop_sync_cutscenes: true,\n            coop_mode: true,\n            coop_social_panel: true,\n",
+            );
+        }
         fs::write(&settings_rs, src).map_err(|e| e.to_string())?;
     }
 
     // 4e. `menus.rs`, `coop.rs` & `updater.rs` : Assistant d'accueil + Auto-Updater + Co-op Multijoueur + Menu Pause accessible (`game`)
     fs::write(zakuro_src.join("launcher_bg.jpg"), LAUNCHER_BG_JPG).map_err(|e| e.to_string())?;
     fs::write(zakuro_src.join("coop.rs"), ZAKURO_COOP_RS).map_err(|e| e.to_string())?;
+    fs::write(zakuro_src.join("coop_pk6.rs"), ZAKURO_COOP_PK6_RS).map_err(|e| e.to_string())?;
+    fs::write(zakuro_src.join("coop_social.rs"), ZAKURO_COOP_SOCIAL_RS).map_err(|e| e.to_string())?;
     let build_commit = std::env::var("GITHUB_SHA")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -1846,6 +1881,13 @@ impl Hotkeys {
             );
             fs::write(&menus_rs, src.clone()).map_err(|e| e.to_string())?;
         }
+        if !src.contains("BLUEORB_SOCIAL_V1") {
+            src = src.replace(
+                "    // BLUEORB_NATIVE_NPC_V1\n",
+                "    // BLUEORB_NATIVE_NPC_V1\n    // BLUEORB_SOCIAL_V1\n    Coop(crate::coop::CoopAction),\n",
+            );
+            fs::write(&menus_rs, src.clone()).map_err(|e| e.to_string())?;
+        }
         if !src.contains("BLUEORB_HOTKEYS_V1") {
             src = src.replace(
                 "    // BLUEORB_NATIVE_NPC_V1",
@@ -1910,15 +1952,8 @@ impl Hotkeys {
             fs::write(&menus_rs, src.clone()).map_err(|e| e.to_string())?;
         }
         if !src.contains("BLUEORB_NO_MULTI_V1") {
+            // BLUEORB_SOCIAL_V1: the pause-menu Multiplayer button and its key hint stay
             src = src.replace("    // BLUEORB_HOTKEYS_V1", "    // BLUEORB_HOTKEYS_V1\n    // BLUEORB_NO_MULTI_V1");
-            src = src.replace(
-                "                    if console_secondary_button(ui, half, 32.0, if cfg!(target_os = \"macos\") { \"Multiplayer & Co-op (⌘4)\" } else { \"Multiplayer & Co-op (F4)\" }, true) {\n                        self.multiplayer_open = true;\n                        self.menu_open = false;\n                    }\n",
-                "",
-            );
-            src = src.replace(
-                "                        launcher_key_hint(ui, if cfg!(target_os = \"macos\") { \"⌘4\" } else { \"F4\" }, \"Multiplayer\");\n",
-                "",
-            );
             src = src.replace(
                 "                        if ui.add_sized([110.0, 20.0], egui::Button::new(text)).clicked() {\n                            self.rebinding = Some(i);\n                            self.rebinding_pad = None;\n                        }",
                 "                        if ui.add_sized([110.0, 20.0], egui::Button::new(text)).clicked() {\n                            self.rebinding = Some(i);\n                            self.rebinding_pad = None;\n                            self.rebinding_hotkey = None;\n                        }",
@@ -3891,39 +3926,28 @@ impl Hotkeys {
             fs::write(&lib_rs, src.clone()).map_err(|e| e.to_string())?;
         }
         if !src.contains("BLUEORB_NO_MULTI_V1") {
+            // BLUEORB_SOCIAL_V1: multiplayer hotkeys (F4, ⌘4 / ⌘⇧M), the co-op overlay and its window stay on
             src = src.replace("// BLUEORB_HOTKEYS_V1", "// BLUEORB_HOTKEYS_V1\n// BLUEORB_NO_MULTI_V1");
-            src = src.replace(
-                "            } else if code == hk.multiplayer {\n                self.menus.multiplayer_open = !self.menus.multiplayer_open;\n                if self.menus.multiplayer_open {\n                    self.menus.menu_open = false;\n                }\n            } else if code == hk.ultrawide {",
-                "            } else if code == hk.ultrawide {",
-            );
-            let two_arms = r#"                KeyCode::Digit4 => {
-                    self.menus.multiplayer_open = !self.menus.multiplayer_open;
-                    if self.menus.multiplayer_open {
-                        self.menus.menu_open = false;
-                    }
-                    return;
-                }
-                KeyCode::KeyM if self.modifiers.shift_key() => {
-                    self.menus.multiplayer_open = !self.menus.multiplayer_open;
-                    if self.menus.multiplayer_open {
-                        self.menus.menu_open = false;
-                    }
-                    return;
-                }
-"#;
-            src = src.replace(two_arms, "");
             src = src.replace(
                 "                KeyCode::Escape if self.game.is_some() => {",
                 "                KeyCode::Escape if self.game.is_none() => {\n                    self.menus.settings_open = !self.menus.settings_open;\n                    return;\n                }\n                KeyCode::Escape if self.game.is_some() => {",
             );
+            fs::write(&lib_rs, src.clone()).map_err(|e| e.to_string())?;
+        }
+        if !src.contains("BLUEORB_SOCIAL_V1") {
+            // Multiplayer side panel (battle / trade requests, Co-op Mode switch) + its actions
+            src = src.replace("// BLUEORB_NO_MULTI_V1", "// BLUEORB_NO_MULTI_V1\n// BLUEORB_SOCIAL_V1");
             src = src.replace(
-                "if settings.coop_enabled && (!menus.menu_open || coop_frame.room_connected || !coop_frame.peers.is_empty()) {",
-                "if false {",
+                "            Action::ToggleNativeNpcSync => self.coop.native_3d_npc_sync = !self.coop.native_3d_npc_sync,",
+                "            Action::ToggleNativeNpcSync => self.coop.native_3d_npc_sync = !self.coop.native_3d_npc_sync,\n            Action::Coop(coop_action) => self.coop.handle_action(coop_action, self.room.as_ref()),",
             );
             src = src.replace(
-                "            if menus.multiplayer_open {\n                actions.extend(coop::draw_multiplayer_window(",
-                "            if false && menus.multiplayer_open {\n                actions.extend(coop::draw_multiplayer_window(",
+                "                    if let Some(text) = &corner {\n                        menus::corner(ui.ctx(), text);\n                    }",
+                "                    actions.extend(coop::draw_social_overlay(ui.ctx(), menus.menu_open, settings, room_conn, coop_ref));\n                    if let Some(text) = &corner {\n                        menus::corner(ui.ctx(), text);\n                    }",
             );
+            if !src.contains("Action::Coop(coop_action)") || !src.contains("coop::draw_social_overlay(") {
+                return Err("patch BLUEORB_SOCIAL_V1 : ancre introuvable dans lib.rs".to_owned());
+            }
             fs::write(&lib_rs, src.clone()).map_err(|e| e.to_string())?;
         }
         if !src.contains("BLUEORB_STEAM_CONTROLLER_V1") {
