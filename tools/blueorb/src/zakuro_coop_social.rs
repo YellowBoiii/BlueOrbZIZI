@@ -22,7 +22,7 @@ use zakuro_core::memory::Memory;
 use zakuro_core::room::{Connection, CoopEvent, Mac};
 
 use super::pk6::{self, MonInfo, Storage};
-use super::{is_heap_ptr, read_u32, read_u8, CoopRuntime, SampledWorld, ORAS_BATTLE_MAIN_PROCESS};
+use super::{is_heap_ptr, read_u32, read_u8, CoopRuntime, SampledWorld, EV_PARTY_ENEMY, EV_PARTY_ENEMY2, EV_PARTY_PARTNER, EV_PARTY_PLAYER};
 use crate::menus::Action;
 use crate::settings::Settings;
 
@@ -31,7 +31,8 @@ const SOCIAL_HEARTBEAT: Duration = Duration::from_secs(2);
 const PARTY_REFRESH: Duration = Duration::from_millis(500);
 const ALLY_FRESHNESS: Duration = Duration::from_secs(20);
 const RESTORE_DELAY: Duration = Duration::from_secs(2);
-const RESTORE_GUARD: Duration = Duration::from_secs(10);
+// long enough to outlast a whiteout (walk to the Center + healing), when the game rewrites the party late
+const RESTORE_GUARD: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequestKind {
@@ -55,7 +56,7 @@ impl RequestKind {
         }
     }
 
-    fn noun(self) -> &'static str {
+    pub fn noun(self) -> &'static str {
         match self {
             RequestKind::Battle => "combat",
             RequestKind::Trade => "échange",
@@ -72,8 +73,10 @@ pub enum CoopAction {
     TradeSelect(u8),
     TradeConfirm,
     TradeCancel,
-    DismissLinkGuide,
     RestoreParty,
+    /// answer to a « X est en combat » card (coop_battle.rs)
+    JoinBattle(bool),
+    Spectate(super::SpectateAction),
 }
 
 #[derive(Debug, Clone)]
@@ -171,19 +174,18 @@ pub(crate) struct PeerAlly {
 pub(crate) struct InjectedAlly {
     team_ptr: u32,
     appended: bool,
+    /// party slot the ally was written into (disambiguates identical Pokémon on restore)
+    target: u8,
     orig_count: u8,
     orig_core: Vec<u8>,
     orig_extra: Vec<u8>,
+    /// every OTHER live slot was already at full HP before the battle (to detect a Center heal after a whiteout)
+    others_full_before: bool,
     pub ally: MonInfo,
     pub partner: Mac,
     pub partner_nick: String,
     left_battle_at: Option<Instant>,
     restored_at: Option<Instant>,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct LinkGuide {
-    pub partner_nick: String,
 }
 
 pub(crate) struct SocialState {
@@ -199,7 +201,6 @@ pub(crate) struct SocialState {
     pub trade: Option<TradeSession>,
     pub injected: Option<InjectedAlly>,
     pub fighting_with: Option<(String, Instant)>,
-    pub link_guide: Option<LinkGuide>,
     pub can_trade_now: bool,
     force_restore: bool,
 }
@@ -224,7 +225,6 @@ impl SocialState {
             trade: None,
             injected: None,
             fighting_with: None,
-            link_guide: None,
             can_trade_now: false,
             force_restore: false,
         }
@@ -246,21 +246,14 @@ impl SocialState {
             .map(|(on, _)| *on)
     }
 
-    /// The partner Pokémon that should join the next battle (the Chef's when possible).
-    fn pick_ally(&self, leader: Option<Mac>) -> Option<(Mac, PeerAlly)> {
-        let fresh = |mac: &Mac, a: &PeerAlly| {
-            a.at.elapsed() < ALLY_FRESHNESS && self.peer_in_coop(mac) == Some(true) && a.info.hp > 0
-        };
-        if let Some(l) = leader {
-            if let Some(a) = self.peer_allies.get(&l).filter(|a| fresh(&l, a)) {
-                return Some((l, a.clone()));
-            }
-        }
-        self.peer_allies
-            .iter()
-            .filter(|(m, a)| fresh(m, a))
-            .max_by_key(|(_, a)| a.at)
-            .map(|(m, a)| (*m, a.clone()))
+    /// The lead of this partner, when it was announced recently and can fight.
+    pub(super) fn ally_of(&self, mac: &Mac) -> Option<PeerAlly> {
+        self.peer_allies.get(mac).filter(|a| a.at.elapsed() < ALLY_FRESHNESS && a.info.hp > 0).cloned()
+    }
+
+    /// No borrowed Pokémon in the local party (never injected, or already taken out: only the late-rewrite guard may remain).
+    pub(super) fn ally_out(&self) -> bool {
+        self.injected.as_ref().is_none_or(|i| i.restored_at.is_some())
     }
 }
 
@@ -273,6 +266,10 @@ fn nickname_of(conn: &Connection, mac: &Mac) -> String {
 }
 
 // ───────────────────────────── memory access ─────────────────────────────
+
+pub(super) fn slot_ptrs_pub(mem: &mut Memory, team_ptr: u32, slot: u8) -> Option<(u32, u32)> {
+    slot_ptrs(mem, team_ptr, slot)
+}
 
 fn slot_ptrs(mem: &mut Memory, team_ptr: u32, slot: u8) -> Option<(u32, u32)> {
     let param = read_u32(mem, team_ptr.wrapping_add(slot as u32 * 4)).filter(|&p| is_heap_ptr(p))?;
@@ -313,7 +310,7 @@ pub(crate) fn read_party_slots(mem: &mut Memory, team_ptr: u32) -> Vec<PartySlot
 }
 
 /// Writes a validated plain block + stats into a slot, in that slot's storage format, and verifies it.
-fn write_mon(mem: &mut Memory, core_ptr: u32, extra_ptr: u32, storage: Storage, plain: &[u8], extra: &[u8]) -> bool {
+pub(super) fn write_mon(mem: &mut Memory, core_ptr: u32, extra_ptr: u32, storage: Storage, plain: &[u8], extra: &[u8]) -> bool {
     if !mem.is_writable(core_ptr, pk6::CORE_SIZE as u32) || !mem.is_writable(extra_ptr, pk6::EXTRA_SIZE as u32) {
         return false;
     }
@@ -337,56 +334,67 @@ fn write_raw(mem: &mut Memory, core_ptr: u32, extra_ptr: u32, core: &[u8], extra
     true
 }
 
-/// Finds the battle setup that references the local team and passes every solo/scripted guard.
-pub(super) fn eligible_battle_cfg(
+/// True when the battle is against a trainer. VERIFIED LIVE: the format word ev+0x30 is 1 in a
+/// trainer battle (Youngster Calvin) and 0 in a wild one; trainer data pointers at ev+0x90..0x9C are
+/// also treated as "trainer" (conservative).
+pub(super) fn event_is_trainer(mem: &mut Memory, ev: u32) -> bool {
+    read_u32(mem, ev.wrapping_add(super::EV_FORMAT)).is_some_and(|f| f & 1 != 0)
+        || (0x90..=0x9C).step_by(4).any(|off| read_u32(mem, ev.wrapping_add(off)).is_some_and(is_heap_ptr))
+}
+
+/// Checks that a running `field::EventBattleCall` is a plain single battle that may become a
+/// double. Returns the setup's PLAYER party (the battle works on a copy of the live party).
+pub(super) fn eligible_battle_event(
     mem: &mut Memory,
-    team_ptr: u32,
+    ev: u32,
     healthy_party_count: u8,
     recent_scripted_event: bool,
 ) -> Option<u32> {
-    let mut candidates = [0u32; 2];
-    candidates[0] = read_u32(mem, ORAS_BATTLE_MAIN_PROCESS.wrapping_add(0x38)).unwrap_or(0);
-    if let Some(mgr) = read_u32(mem, ORAS_BATTLE_MAIN_PROCESS.wrapping_add(0x3C)).filter(|&p| is_heap_ptr(p)) {
-        candidates[1] = read_u32(mem, mgr.wrapping_add(0x10)).unwrap_or(0);
-    }
-    for cfg in candidates {
-        if !is_heap_ptr(cfg) || read_u32(mem, cfg.wrapping_add(0x4C)) != Some(team_ptr) {
-            continue;
-        }
-        let Some(opp_team) = read_u32(mem, cfg.wrapping_add(0x50)).filter(|&p| is_heap_ptr(p)) else { continue };
-        let is_against_trainer = read_u8(mem, cfg).unwrap_or(0) != 0;
-        let Some(fmt) = read_u8(mem, cfg.wrapping_add(0x01)) else { continue };
-        let opp_count = read_u8(mem, opp_team.wrapping_add(0x18)).unwrap_or(0);
-        let has_native_ally_or_multi = read_u32(mem, cfg.wrapping_add(0x54)).is_some_and(is_heap_ptr)
-            || read_u32(mem, cfg.wrapping_add(0x58)).is_some_and(is_heap_ptr);
-        let ok = super::should_upgrade_battle_to_double(
+    let player = read_u32(mem, ev.wrapping_add(EV_PARTY_PLAYER)).filter(|&p| is_heap_ptr(p))?;
+    let enemy = read_u32(mem, ev.wrapping_add(EV_PARTY_ENEMY)).filter(|&p| is_heap_ptr(p))?;
+    let is_against_trainer = event_is_trainer(mem, ev);
+    let opp_count = read_u8(mem, enemy.wrapping_add(0x18)).unwrap_or(0);
+    let has_native_ally_or_multi = read_u32(mem, ev.wrapping_add(EV_PARTY_PARTNER)).is_some_and(is_heap_ptr)
+        || read_u32(mem, ev.wrapping_add(EV_PARTY_ENEMY2)).is_some_and(is_heap_ptr);
+    // already a double / horde / triple-like format: leave it alone
+    // Trainer doubles work (VERIFIED LIVE on Youngster Calvin: 2 v 2 with Linoone + Swellow) as long as the
+    // trainer is also written into the second enemy trainer slot (+0xA4, done by apply_double_battle_format).
+    // Trainer battles are always started from a script, so the "recent cutscene" guard cannot apply to them.
+    let trainer_ok = is_against_trainer
+        && opp_count >= 2
+        && read_u32(mem, ev.wrapping_add(super::EV_TRAINER_ENEMY)).is_some_and(is_heap_ptr)
+        && read_u32(mem, ev.wrapping_add(super::EV_TRAINER_ENEMY2)) == Some(0)
+        && read_u32(mem, ev.wrapping_add(super::EV_FORMAT)) == Some(1);
+    let wild_ok = !is_against_trainer && read_u32(mem, ev.wrapping_add(super::EV_FORMAT)).is_some_and(|f| f & 0x500 == 0);
+    let scripted = recent_scripted_event && !is_against_trainer;
+    let ok = (wild_ok || trainer_ok)
+        && super::should_upgrade_battle_to_double(
             healthy_party_count,
-            fmt,
+            0,
             is_against_trainer,
             opp_count,
-            read_u8(mem, cfg.wrapping_add(0xB0)).unwrap_or(0) != 0,
-            read_u8(mem, cfg.wrapping_add(0xB2)).unwrap_or(0) != 0,
-            read_u8(mem, cfg.wrapping_add(0xB3)).unwrap_or(0) != 0,
+            false,
+            false,
+            false,
             has_native_ally_or_multi,
-            recent_scripted_event,
+            scripted,
         );
-        if ok && mem.is_writable(cfg.wrapping_add(0x01), 1) {
-            return Some(cfg);
-        }
-    }
-    None
+    (ok && mem.is_writable(player.wrapping_add(0x18), 1)).then_some(player)
 }
 
 /// Puts a temporary copy of the partner's lead into the local party (second battle position),
 /// then upgrades the battle to a 2v2 Double Battle. Returns what is needed to undo it.
-fn try_coop_battle_with_ally(
+pub(super) fn try_coop_battle_with_ally(
     mem: &mut Memory,
-    team_ptr: u32,
+    ev: u32,
+    live_team: u32,
     ally: &PeerAlly,
     partner: Mac,
     partner_nick: &str,
     recent_scripted: bool,
 ) -> Option<InjectedAlly> {
+    // the battle plays on a COPY of the party stored in its setup: that is what gets the ally
+    let team_ptr = read_u32(mem, ev.wrapping_add(EV_PARTY_PLAYER)).filter(|&p| is_heap_ptr(p))?;
     let slots = read_party_slots(mem, team_ptr);
     let storage = slots.first()?.storage;
     let healthy: Vec<u8> = slots
@@ -397,7 +405,7 @@ fn try_coop_battle_with_ally(
     let lead = *healthy.first()?;
     let count = read_u8(mem, team_ptr.wrapping_add(0x18))?.min(6);
 
-    let cfg = eligible_battle_cfg(mem, team_ptr, healthy.len() as u8 + 1, recent_scripted)?;
+    eligible_battle_event(mem, ev, healthy.len() as u8 + 1, recent_scripted)?;
 
     let (target, appended) = match healthy.get(1) {
         Some(&second) => (second, false),
@@ -416,13 +424,24 @@ fn try_coop_battle_with_ally(
     if appended {
         mem.write_bytes(team_ptr.wrapping_add(0x18), &[count + 1]);
     }
-    super::apply_double_battle_format(mem, cfg);
+    super::apply_double_battle_format(mem, ev);
+
+    // what the LIVE party looked like before the battle: the game may copy the battle party back
+    // into it afterwards, and then restore_party() must be able to undo the ally.
+    let live_count = read_u8(mem, live_team.wrapping_add(0x18)).unwrap_or(0).min(6);
+    let live_target = if appended { live_count } else { target };
+    let (live_core, live_extra) = match slot_ptrs(mem, live_team, live_target) {
+        Some((c, e)) => read_raw(mem, c, e),
+        None => (orig_core.clone(), orig_extra.clone()),
+    };
     Some(InjectedAlly {
-        team_ptr,
+        team_ptr: live_team,
         appended,
-        orig_count: count,
-        orig_core,
-        orig_extra,
+        target: live_target,
+        orig_count: live_count,
+        orig_core: live_core,
+        orig_extra: live_extra,
+        others_full_before: live_others_full(mem, live_team, live_target),
         ally: ally.info.clone(),
         partner,
         partner_nick: partner_nick.to_owned(),
@@ -431,15 +450,54 @@ fn try_coop_battle_with_ally(
     })
 }
 
+
+/// True when every live party slot except `skip` is at full HP (or there is none).
+fn live_others_full(mem: &mut Memory, team: u32, skip: u8) -> bool {
+    read_party_slots(mem, team)
+        .iter()
+        .filter(|s| s.slot != skip && !s.info.is_egg)
+        .all(|s| s.info.hp >= s.info.max_hp)
+}
+
+/// The original Pokémon's stats block with HP restored to max and the status cleared: what the Pokémon
+/// Center did to the rest of the party while the ally was standing in this slot (whiteout).
+fn healed_extra(orig_core: &[u8], orig_extra: &[u8]) -> Vec<u8> {
+    let Some((plain, storage)) = pk6::to_plain(orig_core) else { return orig_extra.to_vec() };
+    let mut e = match storage {
+        Storage::Encrypted => pk6::crypt_extra(orig_extra, pk6::encryption_constant(&plain)),
+        Storage::Plain => orig_extra.to_vec(),
+    };
+    if e.len() >= 12 {
+        let max = [e[10], e[11]];
+        e[8] = max[0];
+        e[9] = max[1];
+        e[0] = 0;
+    }
+    match storage {
+        Storage::Encrypted => pk6::crypt_extra(&e, pk6::encryption_constant(&plain)),
+        Storage::Plain => e,
+    }
+}
+
 /// Removes the temporary ally from the party and puts the original slot back. Returns false if
 /// the ally could not be found (already gone).
-fn restore_party(mem: &mut Memory, inj: &InjectedAlly) -> bool {
+fn restore_party(mem: &mut Memory, inj: &InjectedAlly, strict: bool) -> bool {
     let team = inj.team_ptr;
     let Some(count) = read_u8(mem, team.wrapping_add(0x18)).map(|c| c.min(6)) else { return false };
     let slots = read_party_slots(mem, team);
-    let Some(found) = slots.iter().find(|s| s.info.same_mon(&inj.ally)).map(|s| s.slot) else {
+    let Some(found) = slots
+        .iter()
+        .find(|s| s.slot == inj.target && s.info.same_mon(&inj.ally))
+        .or_else(|| if strict { None } else { slots.iter().rev().find(|s| s.info.same_mon(&inj.ally)) })
+        .map(|s| s.slot)
+    else {
         return false;
     };
+    // Whiteout: the Center healed everybody else while the ally stood in this slot, so heal the original too.
+    let healed_now = !inj.others_full_before
+        && slots.iter().filter(|s| s.slot != found && !s.info.is_egg).count() > 0
+        && slots.iter().filter(|s| s.slot != found && !s.info.is_egg).all(|s| s.info.hp >= s.info.max_hp);
+    let orig_extra_now = if healed_now { healed_extra(&inj.orig_core, &inj.orig_extra) } else { inj.orig_extra.clone() };
     if inj.appended {
         if count <= inj.orig_count {
             return false;
@@ -451,7 +509,7 @@ fn restore_party(mem: &mut Memory, inj: &InjectedAlly) -> bool {
             write_raw(mem, dst.0, dst.1, &c, &e);
         }
         if let Some(last) = slot_ptrs(mem, team, count - 1) {
-            write_raw(mem, last.0, last.1, &inj.orig_core, &inj.orig_extra);
+            write_raw(mem, last.0, last.1, &inj.orig_core, &orig_extra_now);
         }
         if mem.is_writable(team.wrapping_add(0x18), 1) {
             mem.write_bytes(team.wrapping_add(0x18), &[count - 1]);
@@ -459,7 +517,7 @@ fn restore_party(mem: &mut Memory, inj: &InjectedAlly) -> bool {
         true
     } else {
         let Some((core, extra)) = slot_ptrs(mem, team, found) else { return false };
-        write_raw(mem, core, extra, &inj.orig_core, &inj.orig_extra)
+        write_raw(mem, core, extra, &inj.orig_core, &orig_extra_now)
     }
 }
 
@@ -511,8 +569,20 @@ impl CoopRuntime {
                 if self.social.incoming.iter().any(|r| r.id == id && r.from == from) {
                     return;
                 }
+                if self.spectate.is_watching() {
+                    // the pop-up would be hidden by the battle being watched
+                    conn.send_coop(CoopEvent::RequestReply { to: from, id, kind: kind.code(), accepted: false });
+                    return;
+                }
                 let nickname = nickname_of(conn, &from);
-                self.set_banner(format!("{nickname} vous propose un {} !", kind.noun()));
+                // BLUEORB_FOUR_V1: with 3 partners somebody else may ask while a trade / a PvP battle is open between two of us:
+                // refused at once (the asker is told), nothing of the open session is touched
+                if self.linktrade.active() || self.pvp.active() || self.social.trade.is_some() {
+                    conn.send_coop(CoopEvent::RequestReply { to: from, id, kind: kind.code(), accepted: false });
+                    self.set_banner(format!("{nickname} vous a sollicité : un échange ou un combat entre joueurs est déjà en cours."));
+                    return;
+                }
+                // no banner: the request pop-up (Accepter / Refuser) already says it; the banner duplicated the text
                 self.social.incoming.push(IncomingRequest { id, from, nickname, kind, at: Instant::now() });
             }
             CoopEvent::RequestCancel { to, id } if to == me => {
@@ -527,13 +597,21 @@ impl CoopRuntime {
                     return;
                 }
                 match RequestKind::from_code(kind) {
+                    // BLUEORB_LINKTRADE_V1: the game's own link trade starts on both machines
+                    Some(RequestKind::Trade) if !self.linktrade.window => match self.trade_open(from, nick.clone(), id, conn) {
+                        Ok(()) => self.set_banner(format!("{nick} a accepté l'échange !")),
+                        Err(why) => self.set_banner(why.0),
+                    },
                     Some(RequestKind::Trade) => {
                         self.social.trade = Some(TradeSession::new(from, nick.clone()));
                         self.set_banner(format!("{nick} a accepté l'échange !"));
                     }
                     Some(RequestKind::Battle) => {
-                        self.social.link_guide = Some(LinkGuide { partner_nick: nick.clone() });
-                        self.set_banner(format!("{nick} a accepté le combat !"));
+                        // BLUEORB_PVPLINK_V1: the game's own link battle starts on both machines
+                        match self.pvp_open(from, nick.clone(), id, conn) {
+                            Ok(()) => self.set_banner(format!("{nick} a accepté le combat !")),
+                            Err(why) => self.set_banner(why.0),
+                        }
                     }
                     None => {}
                 }
@@ -582,11 +660,11 @@ impl CoopRuntime {
 
     /// Applies a click from the social panel.
     pub fn handle_action(&mut self, action: CoopAction, room: Option<&Connection>) {
+        if let CoopAction::Spectate(a) = action {
+            self.spectate_action(a, room);
+            return;
+        }
         match action {
-            CoopAction::DismissLinkGuide => {
-                self.social.link_guide = None;
-                return;
-            }
             CoopAction::RestoreParty => {
                 self.social.force_restore = true;
                 return;
@@ -598,7 +676,20 @@ impl CoopRuntime {
             return;
         };
         match action {
+            CoopAction::JoinBattle(yes) => self.battle2_answer(yes, conn),
             CoopAction::SendRequest { to, kind } => {
+                if kind == RequestKind::Trade && !self.linktrade.window {
+                    if let Err(why) = self.trade_check_free() {
+                        self.set_banner(why.0);
+                        return;
+                    }
+                }
+                if kind == RequestKind::Battle {
+                    if let Err(why) = self.pvp_check_free() {
+                        self.set_banner(why.0);
+                        return;
+                    }
+                }
                 if let Some(old) = self.social.outgoing.take() {
                     conn.send_coop(CoopEvent::RequestCancel { to: old.to, id: old.id });
                 }
@@ -616,10 +707,29 @@ impl CoopRuntime {
             }
             CoopAction::AnswerRequest { id, from, accept } => {
                 let Some(req) = self.social.incoming.iter().find(|r| r.id == id && r.from == from).cloned() else { return };
+                if accept && req.kind == RequestKind::Trade && !self.linktrade.window {
+                    if let Err(why) = self.trade_check_free() {
+                        self.set_banner(why.0);
+                        return;
+                    }
+                }
+                if accept && req.kind == RequestKind::Battle {
+                    // in a menu / dialogue / battle: a small message, the card stays
+                    if let Err(why) = self.pvp_check_free() {
+                        self.set_banner(why.0);
+                        return;
+                    }
+                }
                 self.social.incoming.retain(|r| !(r.id == id && r.from == from));
                 conn.send_coop(CoopEvent::RequestReply { to: from, id, kind: req.kind.code(), accepted: accept });
                 if accept {
                     match req.kind {
+                        RequestKind::Trade if !self.linktrade.window => {
+                            // BLUEORB_LINKTRADE_V1
+                            if let Err(why) = self.trade_open(from, req.nickname.clone(), id, conn) {
+                                self.set_banner(why.0);
+                            }
+                        }
                         RequestKind::Trade => {
                             if let Some(old) = self.social.trade.take() {
                                 conn.send_coop(CoopEvent::TradeCancel { to: old.partner });
@@ -627,7 +737,10 @@ impl CoopRuntime {
                             self.social.trade = Some(TradeSession::new(from, req.nickname.clone()));
                         }
                         RequestKind::Battle => {
-                            self.social.link_guide = Some(LinkGuide { partner_nick: req.nickname.clone() });
+                            // BLUEORB_PVPLINK_V1
+                            if let Err(why) = self.pvp_open(from, req.nickname.clone(), id, conn) {
+                                self.set_banner(why.0);
+                            }
                         }
                     }
                 }
@@ -681,7 +794,7 @@ impl CoopRuntime {
                     }
                 }
             }
-            CoopAction::DismissLinkGuide | CoopAction::RestoreParty => {}
+            CoopAction::RestoreParty | CoopAction::Spectate(_) => {}
         }
     }
 
@@ -692,7 +805,6 @@ impl CoopRuntime {
         room: Option<&Connection>,
         settings: &Settings,
         world: Option<&SampledWorld>,
-        recent_scripted: bool,
     ) {
         let now = Instant::now();
         self.social.incoming.retain(|r| r.at.elapsed() < REQUEST_TIMEOUT);
@@ -707,6 +819,24 @@ impl CoopRuntime {
             self.social.trade = None;
         }
 
+        // Peers that left the room (or a dropped connection) can no longer answer anything
+        {
+            let present: Option<Vec<Mac>> = room.map(|c| c.members().into_iter().map(|m| m.mac).collect());
+            let gone = |mac: &Mac| present.as_ref().is_none_or(|p| !p.contains(mac));
+            self.social.incoming.retain(|r| !gone(&r.from));
+            if self.social.outgoing.as_ref().is_some_and(|o| gone(&o.to)) {
+                self.social.outgoing = None;
+                self.set_banner("Le joueur a quitté le salon : demande annulée.");
+            }
+            if self.social.trade.as_ref().is_some_and(|t| t.committed_at.is_none() && gone(&t.partner)) {
+                self.social.trade = None;
+                self.set_banner("Le partenaire a quitté le salon : échange annulé.");
+            }
+            if present.as_ref().is_none_or(|p| p.len() < 2) {
+                self.social.fighting_with = None;
+            }
+        }
+
         let Some(world) = world else {
             self.social.can_trade_now = false;
             return;
@@ -716,7 +846,7 @@ impl CoopRuntime {
             && !in_battle
             && !world.in_cutscene
             && world.player_slot.is_some()
-            && self.social.injected.is_none();
+            && self.social.ally_out();
 
         if let Some(team_ptr) = world.team_ptr {
             if self.social.last_party_read.elapsed() >= PARTY_REFRESH {
@@ -734,31 +864,9 @@ impl CoopRuntime {
                 self.social.last_heartbeat = now;
                 self.social.last_coop_mode = Some(settings.coop_mode);
                 conn.send_coop(CoopEvent::CoopMode(settings.coop_mode));
-                if settings.coop_mode && !in_battle && self.social.injected.is_none() {
+                if settings.coop_mode && !in_battle && self.social.ally_out() {
                     if let Some(lead) = self.social.local_party.iter().find(|s| !s.info.is_egg && s.info.hp > 0) {
                         conn.send_coop(CoopEvent::AllyMon { core: lead.plain.clone(), extra: lead.extra.clone() });
-                    }
-                }
-            }
-        }
-
-        // Co-op Double Battle: bring the partner's lead into the local battle
-        if in_battle
-            && room.is_some()
-            && settings.coop_mode
-            && settings.coop_double_battle
-            && self.tutorial_unlocked(settings)
-            && !self.battle_double_applied
-            && self.social.injected.is_none()
-        {
-            if let (Some(team_ptr), Some(conn)) = (world.team_ptr, room) {
-                if let Some((partner, ally)) = self.social.pick_ally(self.leader_mac) {
-                    let nick = nickname_of(conn, &partner);
-                    if let Some(inj) = try_coop_battle_with_ally(memory, team_ptr, &ally, partner, &nick, recent_scripted) {
-                        self.battle_double_applied = true;
-                        self.set_banner(format!("Combat Coop : {} de {nick} rejoint le combat !", ally.info.label()));
-                        conn.send_coop(CoopEvent::AllyBattle { to: partner, active: true });
-                        self.social.injected = Some(inj);
                     }
                 }
             }
@@ -776,7 +884,7 @@ impl CoopRuntime {
                     None => {
                         let free = world.in_overworld && !world.in_cutscene;
                         if force || (free && left.elapsed() >= RESTORE_DELAY) {
-                            restore_party(memory, inj);
+                            restore_party(memory, inj, false);
                             inj.restored_at = Some(now);
                             if let Some(conn) = room {
                                 conn.send_coop(CoopEvent::AllyBattle { to: inj.partner, active: false });
@@ -785,7 +893,7 @@ impl CoopRuntime {
                     }
                     Some(at) if at.elapsed() < RESTORE_GUARD => {
                         // the game may write the ally back after an evolution / new move screen
-                        restore_party(memory, inj);
+                        restore_party(memory, inj, true);
                     }
                     Some(_) => finished = true,
                 }
@@ -893,7 +1001,7 @@ fn hotkey_hint() -> &'static str {
 }
 
 /// Draws the Multiplayer side panel next to the game, plus request pop-ups, the trade window
-/// and the link-battle guide.
+/// and the party tools.
 pub fn draw_social_overlay(
     ctx: &egui::Context,
     menu_open: bool,
@@ -901,7 +1009,11 @@ pub fn draw_social_overlay(
     room: Option<&Connection>,
     coop: &CoopRuntime,
 ) -> Vec<Action> {
-    let mut actions = Vec::new();
+    let mut actions = super::spectate::draw_spectate(ctx, settings, coop);
+    if coop.spectate.is_watching() {
+        return actions; // the battle watched covers everything
+    }
+    actions.extend(super::battle2::draw_battle2(ctx, coop));
     if menu_open {
         return actions;
     }
@@ -909,7 +1021,8 @@ pub fn draw_social_overlay(
     let before = settings.clone();
 
     // ── Side panel
-    if settings.coop_social_panel {
+    // the side panel is gone: everything (mode Coop, combat, échange) lives in the F4 window
+    if false && settings.coop_social_panel {
         let collapsed_id = egui::Id::new("blueorb_social_collapsed");
         let collapsed = ctx.data(|d| d.get_temp::<bool>(collapsed_id)).unwrap_or(false);
         egui::Area::new(egui::Id::new("blueorb_social_panel"))
@@ -965,7 +1078,7 @@ pub fn draw_social_overlay(
                     if others.is_empty() {
                         ui.label(RichText::new("En attente d'un partenaire…").size(11.5).color(Color32::from_rgb(252, 206, 108)));
                     }
-                    for m in others.iter().take(3) {
+                    for m in others.iter() {
                         ui.separator();
                         let coop_on = s.peer_in_coop(&m.mac);
                         ui.horizontal(|ui| {
@@ -1135,37 +1248,6 @@ pub fn draw_social_overlay(
         }
     }
 
-    // ── Link battle guide (real PvP battle where each player commands their own team)
-    if let Some(guide) = &s.link_guide {
-        let mut open = true;
-        egui::Window::new(format!("Combat contre {}", guide.partner_nick))
-            .id(egui::Id::new("blueorb_link_battle_guide"))
-            .collapsible(false)
-            .resizable(false)
-            .open(&mut open)
-            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .show(ctx, |ui| {
-                ui.set_width(380.0);
-                ui.label("Le combat se fait en lien local natif du jeu, relayé par le salon BlueOrb : chacun commande sa propre équipe.");
-                ui.add_space(4.0);
-                ui.label("1. Restez tous les deux connectés au même salon.");
-                ui.label("2. Sur l'écran tactile, ouvrez le PSS puis touchez l'icône de votre partenaire.");
-                ui.label("3. Choisissez « Combat » ; l'autre joueur accepte l'invitation en jeu.");
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new("Fonction expérimentale : dépend de l'émulation du sans-fil local.")
-                        .size(11.0)
-                        .weak(),
-                );
-                if ui.button("Compris").clicked() {
-                    actions.push(Action::Coop(CoopAction::DismissLinkGuide));
-                }
-            });
-        if !open {
-            actions.push(Action::Coop(CoopAction::DismissLinkGuide));
-        }
-    }
-
     if *settings != before {
         actions.push(Action::Settings);
     }
@@ -1213,6 +1295,7 @@ mod tests {
         let alice = Connection::join(&address, "Alice", "").unwrap();
         let bob = Connection::join(&address, "Bob", "").unwrap();
         let (mut ra, mut rb) = (CoopRuntime::new(), CoopRuntime::new());
+        (ra.linktrade.window, rb.linktrade.window) = (true, true); // the old window of the mod
         ra.social.local_party = vec![fake_slot(0, 0x1111, 25), fake_slot(1, 0x2222, 258)];
         rb.social.local_party = vec![fake_slot(0, 0x3333, 280)];
         ra.social.can_trade_now = true;
@@ -1259,6 +1342,7 @@ mod tests {
         let alice = Connection::join(&address, "Alice", "").unwrap();
         let bob = Connection::join(&address, "Bob", "").unwrap();
         let (mut ra, mut rb) = (CoopRuntime::new(), CoopRuntime::new());
+        (ra.linktrade.window, rb.linktrade.window) = (true, true); // the old window of the mod
         ra.social.local_party = vec![fake_slot(0, 0x1111, 25), fake_slot(1, 0x2222, 258)];
         rb.social.local_party = vec![fake_slot(0, 0x3333, 280), fake_slot(1, 0x4444, 252)];
         ra.social.can_trade_now = true;
@@ -1281,5 +1365,48 @@ mod tests {
         assert!(!ra.social.trade.as_ref().unwrap().pending_commit);
         pump(&mut rb, &bob);
         assert!(!rb.social.trade.as_ref().unwrap().my_confirmed, "Bob must re-confirm the new offer");
+    }
+
+    #[test]
+    fn four_players_a_request_reaches_only_its_target_and_a_busy_player_refuses_at_once() {
+        let server = Server::start(0, "four-social", "", 4).unwrap();
+        let address = format!("127.0.0.1:{}", server.port());
+        let a = Connection::join(&address, "Alice", "").unwrap();
+        let b = Connection::join(&address, "Bob", "").unwrap();
+        let c = Connection::join(&address, "Cleo", "").unwrap();
+        let d = Connection::join(&address, "Dan", "").unwrap();
+        for _ in 0..400 {
+            if [&a, &b, &c, &d].iter().all(|m| m.members().len() == 4) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (mut ra, mut rb, mut rc, mut rd) = (CoopRuntime::new(), CoopRuntime::new(), CoopRuntime::new(), CoopRuntime::new());
+        for r in [&mut ra, &mut rb, &mut rc, &mut rd] {
+            r.linktrade.window = true; // the old window of the mod: no game state needed
+            r.social.can_trade_now = true;
+            r.social.local_party = vec![fake_slot(0, 0x1111, 25)];
+        }
+        // Alice asks Cleo, and only Cleo hears it
+        ra.handle_action(CoopAction::SendRequest { to: c.mac(), kind: RequestKind::Trade }, Some(&a));
+        assert!(pump(&mut rc, &c) > 0);
+        assert_eq!(rc.social.incoming.len(), 1);
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(b.drain_coop().is_empty(), "Bob must not receive a request addressed to Cleo");
+        assert!(d.drain_coop().is_empty(), "Dan must not receive a request addressed to Cleo");
+        // Cleo is busy with a session (any kind): Dan's request is refused at once and she gets no pop-up
+        rc.social.incoming.clear();
+        rc.social.trade = Some(TradeSession::new(a.mac(), "Alice".to_owned()));
+        rd.handle_action(CoopAction::SendRequest { to: c.mac(), kind: RequestKind::Trade }, Some(&d));
+        assert!(rd.social.outgoing.is_some());
+        pump(&mut rc, &c);
+        assert!(rc.social.incoming.is_empty());
+        assert_eq!(rc.social.trade.as_ref().map(|t| t.partner), Some(a.mac()), "her session is untouched");
+        pump(&mut rd, &d);
+        assert!(rd.social.outgoing.is_none(), "Dan learns that Cleo is busy");
+        // a request to somebody else is still fine
+        rd.handle_action(CoopAction::SendRequest { to: b.mac(), kind: RequestKind::Trade }, Some(&d));
+        assert!(pump(&mut rb, &b) > 0);
+        assert_eq!(rb.social.incoming.first().map(|r| r.kind), Some(RequestKind::Trade));
     }
 }

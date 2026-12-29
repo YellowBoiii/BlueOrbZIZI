@@ -129,7 +129,6 @@ pub fn checksum(plain: &[u8]) -> u16 {
 }
 
 /// Recomputes the checksum of a decrypted block in place.
-#[cfg(test)]
 pub fn refresh_checksum(plain: &mut [u8]) {
     let sum = checksum(plain);
     plain[6..8].copy_from_slice(&sum.to_le_bytes());

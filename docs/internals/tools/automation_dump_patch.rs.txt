@@ -1,0 +1,161 @@
+//! test-only automation (BLUEORB_AUTOMATION=<port>), build dir only.
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
+use std::sync::mpsc::{channel, Sender};
+use std::sync::{Mutex, OnceLock};
+use zakuro_core::services::hid::{InputState, PadState};
+use zakuro_core::System;
+
+pub enum AppCommand { Host, Join(String), CoopMode(bool), Nickname(String), AcceptFirst(bool), Request(crate::coop::RequestKind) }
+enum Timed { Hold { input: InputState, left: u32 }, Wait { left: u32 } }
+struct Auto { queue: VecDeque<(String, Sender<String>)>, current: Option<(Timed, Sender<String>)>, app: Vec<AppCommand> }
+pub static EXPERIMENT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+static AUTO: OnceLock<Option<Mutex<Auto>>> = OnceLock::new();
+
+fn auto() -> Option<&'static Mutex<Auto>> {
+    AUTO.get_or_init(|| {
+        let port: u16 = std::env::var("BLUEORB_AUTOMATION").ok()?.trim().parse().ok()?;
+        let listener = TcpListener::bind(("127.0.0.1", port)).ok()?;
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let Ok(reader) = stream.try_clone() else { return };
+                    let mut writer = stream;
+                    for line in BufReader::new(reader).lines() {
+                        let Ok(line) = line else { break };
+                        let (tx, rx) = channel();
+                        if let Some(a) = auto() { if let Ok(mut a) = a.lock() { a.queue.push_back((line, tx)); } }
+                        let reply = rx.recv().unwrap_or_else(|_| "err dropped".to_owned());
+                        if writer.write_all(format!("{reply}\n").as_bytes()).is_err() { break; }
+                    }
+                });
+            }
+        });
+        Some(Mutex::new(Auto { queue: VecDeque::new(), current: None, app: Vec::new() }))
+    }).as_ref()
+}
+pub fn enabled() -> bool { auto().is_some() }
+
+fn buttons(spec: &str) -> PadState {
+    let mut b = PadState::empty();
+    for name in spec.split('+') {
+        b |= match name.to_ascii_uppercase().as_str() {
+            "A" => PadState::A, "B" => PadState::B, "X" => PadState::X, "Y" => PadState::Y,
+            "L" => PadState::L, "R" => PadState::R, "START" => PadState::START, "SELECT" => PadState::SELECT,
+            "UP" => PadState::UP | PadState::CIRCLE_UP, "DOWN" => PadState::DOWN | PadState::CIRCLE_DOWN,
+            "LEFT" => PadState::LEFT | PadState::CIRCLE_LEFT, "RIGHT" => PadState::RIGHT | PadState::CIRCLE_RIGHT,
+            _ => PadState::empty(),
+        };
+    }
+    b
+}
+pub fn frame_input(player: InputState) -> InputState {
+    let Some(a) = auto() else { return player };
+    let Ok(a) = a.lock() else { return player };
+    match &a.current { Some((Timed::Hold { input, .. }, _)) => *input, _ => player }
+}
+pub fn take_app_commands() -> Vec<AppCommand> {
+    auto().and_then(|a| a.lock().ok().map(|mut a| std::mem::take(&mut a.app))).unwrap_or_default()
+}
+fn shot(system: &mut System, path: &str) -> Result<(), String> {
+    let top = system.read_screen(zakuro_common::Screen::Top);
+    let bot = system.read_screen(zakuro_common::Screen::Bottom);
+    let (tw, th, bw, bh) = (400u32, 240u32, 320u32, 240u32);
+    if top.len() < (tw * th * 4) as usize || bot.len() < (bw * bh * 4) as usize { return Err("screen".into()); }
+    let mut img = vec![0u8; (tw * (th + bh) * 4) as usize];
+    img[..(tw * th * 4) as usize].copy_from_slice(&top[..(tw * th * 4) as usize]);
+    for y in 0..bh {
+        let dst = ((th + y) * tw + 40) * 4; let src = y * bw * 4;
+        img[dst as usize..(dst + bw * 4) as usize].copy_from_slice(&bot[src as usize..(src + bw * 4) as usize]);
+    }
+    image::save_buffer(path, &img, tw, th + bh, image::ColorType::Rgba8).map_err(|e| e.to_string())
+}
+pub fn after_frame(system: &mut System, status: impl Fn() -> String) {
+    let Some(a) = auto() else { return };
+    let Ok(mut a) = a.lock() else { return };
+    if let Some((t, tx)) = a.current.take() {
+        let (left, t) = match t {
+            Timed::Hold { input, left } => (left - 1, Timed::Hold { input, left: left - 1 }),
+            Timed::Wait { left } => (left - 1, Timed::Wait { left: left - 1 }),
+        };
+        if left == 0 { let _ = tx.send("ok".into()); } else { a.current = Some((t, tx)); return; }
+    }
+    while a.current.is_none() {
+        let Some((line, tx)) = a.queue.pop_front() else { break };
+        let mut p = line.split_whitespace();
+        let cmd = p.next().unwrap_or("").to_owned();
+        let arg = |p: &mut std::str::SplitWhitespace| p.next().map(str::to_owned);
+        match cmd.as_str() {
+            "press" => {
+                let b = buttons(&arg(&mut p).unwrap_or_default());
+                let n: u32 = arg(&mut p).and_then(|s| s.parse().ok()).unwrap_or(5);
+                let mut input = InputState { buttons: b, ..InputState::default() };
+                if b.contains(PadState::UP) { input.circle_y = 1.0; }
+                if b.contains(PadState::DOWN) { input.circle_y = -1.0; }
+                if b.contains(PadState::LEFT) { input.circle_x = -1.0; }
+                if b.contains(PadState::RIGHT) { input.circle_x = 1.0; }
+                a.current = Some((Timed::Hold { input, left: n.max(1) }, tx));
+            }
+            "wait" => { let n: u32 = arg(&mut p).and_then(|s| s.parse().ok()).unwrap_or(1); a.current = Some((Timed::Wait { left: n.max(1) }, tx)); }
+            "shot" => { let r = shot(system, &arg(&mut p).unwrap_or_default()); let _ = tx.send(match r { Ok(()) => "ok".into(), Err(e) => format!("err {e}") }); }
+            "dump" => {
+                // dump ADDR LEN FILE (hex addr/len)
+                let a0 = arg(&mut p).and_then(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok()).unwrap_or(0);
+                let n = arg(&mut p).and_then(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok()).unwrap_or(0);
+                let f = arg(&mut p).unwrap_or_default();
+                let mut buf = vec![0u8; n as usize];
+                let mut got = 0usize;
+                // read page by page, zero for unreadable
+                let mut off = 0u32;
+                while off < n { let chunk = (n - off).min(0x1000); if system.memory.is_readable(a0.wrapping_add(off), chunk) { system.memory.read_bytes(a0.wrapping_add(off), &mut buf[off as usize..(off + chunk) as usize]); got += chunk as usize; } off += chunk; }
+                let r = std::fs::write(&f, &buf);
+                let _ = tx.send(format!("{} readable={}", if r.is_ok() { "ok" } else { "err write" }, got));
+            }
+            "maps" => {
+                let mut s = String::new();
+                for m in system.memory.mappings() { s.push_str(&format!("{:08X}+{:X};", m.base, m.size)); }
+                let _ = tx.send(format!("ok {s}"));
+            }
+            "find32" => {
+                // find32 VALUE LO HI : aligned words equal to VALUE
+                let v = arg(&mut p).and_then(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok()).unwrap_or(0);
+                let lo = arg(&mut p).and_then(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok()).unwrap_or(0);
+                let hi = arg(&mut p).and_then(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok()).unwrap_or(0);
+                let mut hits = Vec::new();
+                let mut base = lo & !3;
+                let mut chunk = vec![0u8; 0x10000];
+                while base < hi && hits.len() < 4000 {
+                    let n = (hi - base).min(0x10000);
+                    if system.memory.is_readable(base, n) {
+                        system.memory.read_bytes(base, &mut chunk[..n as usize]);
+                        for i in (0..n as usize).step_by(4) { if u32::from_le_bytes([chunk[i], chunk[i+1], chunk[i+2], chunk[i+3]]) == v { hits.push(base + i as u32); } }
+                    }
+                    base = base.wrapping_add(n); if base == 0 { break; }
+                }
+                let _ = tx.send(format!("ok {}", hits.iter().map(|h| format!("{h:08X}")).collect::<Vec<_>>().join(",")));
+            }
+            "wr" => {
+                // wr ADDR HEXBYTES
+                let a0 = arg(&mut p).and_then(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok()).unwrap_or(0);
+                let hex = arg(&mut p).unwrap_or_default();
+                let bytes: Vec<u8> = (0..hex.len() / 2).filter_map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()).collect();
+                let ok = system.memory.is_writable(a0, bytes.len() as u32);
+                if ok { system.memory.write_bytes(a0, &bytes); }
+                let _ = tx.send(if ok { "ok".into() } else { "err not writable".into() });
+            }
+            "status" => { let _ = tx.send(format!("ok {}", status())); }
+            "exp" => { let z: i32 = arg(&mut p).and_then(|s| s.parse().ok()).unwrap_or(-1); EXPERIMENT.store(z, std::sync::atomic::Ordering::SeqCst); let _ = tx.send("ok".into()); }
+            "host" => { a.app.push(AppCommand::Host); let _ = tx.send("ok".into()); }
+            "join" => { a.app.push(AppCommand::Join(arg(&mut p).unwrap_or_default())); let _ = tx.send("ok".into()); }
+            "nick" => { a.app.push(AppCommand::Nickname(arg(&mut p).unwrap_or_default())); let _ = tx.send("ok".into()); }
+            "coopmode" => { a.app.push(AppCommand::CoopMode(arg(&mut p).as_deref() == Some("1"))); let _ = tx.send("ok".into()); }
+            "accept" | "decline" => { a.app.push(AppCommand::AcceptFirst(cmd == "accept")); let _ = tx.send("ok".into()); }
+            "request" => {
+                let k = if arg(&mut p).as_deref() == Some("trade") { crate::coop::RequestKind::Trade } else { crate::coop::RequestKind::Battle };
+                a.app.push(AppCommand::Request(k)); let _ = tx.send("ok".into());
+            }
+            _ => { let _ = tx.send("err unknown".into()); }
+        }
+    }
+}

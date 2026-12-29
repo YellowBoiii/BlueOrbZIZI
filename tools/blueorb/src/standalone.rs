@@ -371,6 +371,7 @@ pub fn launch_standalone_app(
 }
 
 fn ensure_git_repo(url: &str, dest: &Path, name: &str) -> Result<(), String> {
+    let pinned = if name == "zakuro" { "14e5786904727f8438600741e6b74b65be5e9f42" } else { "d143f2c51834bd89f32c0ac79465f1855d7d6f8e" };
     let version_file = dest.join(".blueorb_patch_version");
     let current_version = fs::read_to_string(&version_file)
         .ok()
@@ -408,6 +409,12 @@ fn ensure_git_repo(url: &str, dest: &Path, name: &str) -> Result<(), String> {
             .arg(dest),
         &format!("git clone {}", name),
     )?;
+    // the patches are written for these exact sources, not for whatever upstream has become since
+    let git_out = |args: &[&str]| Command::new("git").arg("-C").arg(dest).args(args).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned());
+    if git_out(&["rev-parse", "HEAD"]).as_deref() != Some(pinned) {
+        run_checked(Command::new("git").arg("-C").arg(dest).args(["fetch", "--depth", "1", "origin", pinned]), &format!("git fetch {name} {pinned}"))?;
+        run_checked(Command::new("git").arg("-C").arg(dest).args(["checkout", "-q", "--detach", pinned]), &format!("git checkout {name} {pinned}"))?;
+    }
     let _ = fs::remove_file(dest.join("rust-toolchain.toml"));
     Ok(())
 }

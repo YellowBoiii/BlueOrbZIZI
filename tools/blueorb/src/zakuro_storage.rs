@@ -39,6 +39,41 @@ pub struct StorageState {
 
 static ACTIVE_STATE: RwLock<Option<StorageState>> = RwLock::new(None);
 
+/// the lock of the data folder this program uses, released when it ends (even by a crash)
+static LOCK: std::sync::Mutex<Option<fs::File>> = std::sync::Mutex::new(None);
+
+/// Two games on the same data folder would overwrite each other's save: false when another BlueOrb uses `root` already.
+/// A folder that cannot be locked (read only, network drive) counts as free.
+pub fn claim(root: &Path) -> bool {
+    let Ok(file) = fs::OpenOptions::new().create(true).truncate(false).write(true).open(root.join(".blueorb.lock")) else { return true };
+    match file.try_lock() {
+        Err(fs::TryLockError::WouldBlock) => false,
+        _ => {
+            if let Ok(mut lock) = LOCK.lock() {
+                *lock = Some(file);
+            }
+            true
+        }
+    }
+}
+
+/// `claim`, with a little patience for a BlueOrb that is closing, and a message when the folder stays taken.
+pub fn claim_or_explain(root: &Path) -> bool {
+    for _ in 0..15 {
+        if claim(root) {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    let _ = rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Info)
+        .set_title("BlueOrb est déjà ouvert")
+        .set_description("Le jeu est déjà ouvert avec cette sauvegarde. Ferme-le d'abord, puis relance BlueOrb.")
+        .set_buttons(rfd::MessageButtons::Ok)
+        .show();
+    false
+}
+
 /// Directory containing the running executable (or AppImage / macOS `.app` parent).
 pub fn executable_dir() -> Option<PathBuf> {
     if let Some(appimage) = std::env::var_os("APPIMAGE").filter(|v| !v.is_empty()) {
@@ -400,6 +435,7 @@ pub fn set_install_mode(mode: InstallMode) -> Result<StorageState, String> {
         needs_first_run_prompt: false,
     };
     apply_runtime_state(&next_state);
+    let _ = claim(&next_state.root_dir);
     Ok(next_state)
 }
 
@@ -421,6 +457,19 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn two_programs_never_share_a_data_folder() {
+        let dir = std::env::temp_dir().join(format!("blueorb-lock-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let other = fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(".blueorb.lock")).unwrap();
+        other.lock().unwrap();
+        assert!(!claim(&dir), "another program has it");
+        drop(other);
+        assert!(claim(&dir), "free again");
+        *LOCK.lock().unwrap() = None;
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn mode_serialization_round_trips() {

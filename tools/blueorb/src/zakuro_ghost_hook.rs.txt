@@ -1,0 +1,39 @@
+        // BLUEORB_GHOST3D: the co-op partner, drawn with the local player's meshes or, when his model is another one, with his own
+        if ghost::enabled() {
+            let ghost_started = std::time::Instant::now(); // BLUEORB_FOUR_V1: up to 3 partners, cost measured for the quality governor
+            let (classic, foreign) = ghost::on_draw(&self.internal, &self.vertex_shader, &self.fixed_attributes, memory, indexed).split();
+            for bank in classic {
+                let mut ghost_uniforms: interpolation::Uniforms = [[0.0; 4]; shader::FLOAT_UNIFORMS];
+                ghost_uniforms.copy_from_slice(&bank);
+                self.swap_uniforms(&mut ghost_uniforms);
+                self.resources.set_pass(raster::Pass::Real);
+                raster::draw(
+                    &self.internal,
+                    &self.vertex_shader,
+                    &self.geometry_shader,
+                    &self.fixed_attributes,
+                    memory,
+                    &mut self.resources,
+                    indexed,
+                    None,
+                );
+                self.swap_uniforms(&mut ghost_uniforms);
+            }
+            for fd in foreign {
+                let mut regs = self.internal.clone();
+                for (r, v) in &fd.regs {
+                    regs[*r] = *v;
+                }
+                let saved_fixed = std::mem::replace(&mut self.fixed_attributes, fd.fixed);
+                self.resources.set_pass(raster::Pass::Real);
+                let mut over = raster::ghost_mesh::Overlay { inner: &mut *memory, blocks: fd.blocks.clone() };
+                let geometry_shader = &self.geometry_shader;
+                let fixed_attributes = &self.fixed_attributes;
+                let resources = &mut self.resources;
+                ghost::with_shader(&fd.shader, &fd.bank, |unit| {
+                    raster::draw(&regs, unit, geometry_shader, fixed_attributes, &mut over, resources, true, None);
+                });
+                self.fixed_attributes = saved_fixed;
+            }
+            ghost::add_cost(ghost_started.elapsed());
+        }

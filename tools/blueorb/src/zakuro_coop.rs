@@ -32,10 +32,33 @@ use crate::settings::{Screens, Settings, TopShape};
 mod pk6;
 #[path = "coop_social.rs"]
 mod social;
+#[path = "coop_spectate.rs"]
+mod spectate;
+#[path = "coop_ghost.rs"]
+mod ghost3d;
+#[path = "coop_skin.rs"]
+mod skins; // BLUEORB_SKIN_V1
+#[path = "coop_warp.rs"]
+mod warp;
+#[path = "coop_access.rs"]
+pub mod access; // BLUEORB_WARPGUARD_V1
+#[path = "coop_wild2.rs"]
+mod wild2; // BLUEORB_BATTLE2_V1
+#[path = "coop_battle.rs"]
+mod battle2; // BLUEORB_BATTLE2_V1
+#[path = "coop_pvp.rs"]
+mod pvp; // BLUEORB_PVPLINK_V1
+#[path = "coop_trade.rs"]
+mod linktrade; // BLUEORB_LINKTRADE_V1
 pub use social::{draw_social_overlay, CoopAction, RequestKind};
+pub use spectate::SpectateAction;
 
 const LAN_DISCOVERY_PORT: u16 = 24874;
 const LAN_MAGIC: &str = "BLUEORB_LAN_V1";
+/// height above the model root (world units) where the nickname of a 3D ghost is anchored (above the head)
+const GHOST_HEAD_HEIGHT: f32 = 27.0;
+/// BLUEORB_FOUR_V1: a room holds up to 8 players (you + 7 partners)
+pub const COOP_MAX_PLAYERS: usize = 8;
 const PRESENCE_SEND_INTERVAL: Duration = Duration::from_millis(50);
 const PARTY_SYNC_INTERVAL: Duration = Duration::from_millis(900);
 const CUTSCENE_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(900);
@@ -43,7 +66,23 @@ const CUTSCENE_SETTLE_DURATION: Duration = Duration::from_millis(1500);
 const SOLO_SCRIPTED_BATTLE_WINDOW: Duration = Duration::from_secs(2);
 const WARP_RETRY_COOLDOWN: Duration = Duration::from_secs(3);
 const WARP_ACTIVE_TIMEOUT: Duration = Duration::from_secs(20);
-const ORAS_BATTLE_MAIN_PROCESS: u32 = 0x08C6_9214;
+/// vtable of `field::EventBattleCall` (exe+0x5DED9C, RTTI VERIFIED static). Every battle the field
+/// starts lives inside one of these events; it embeds the battle setup (VERIFIED LIVE: parties at
+/// +0x7C..+0x88). The old `battle::Process` heap address (0x08C69214) is 0 in a real battle.
+const ORAS_EVENT_BATTLE_CALL_VTABLE: u32 = 0x005D_ED9C;
+/// setup party pointers inside the EventBattleCall: player, enemy, partner, enemy 2 (VERIFIED LIVE)
+const EV_PARTY_PLAYER: u32 = 0x7C;
+const EV_PARTY_ENEMY: u32 = 0x80;
+const EV_PARTY_PARTNER: u32 = 0x84;
+const EV_PARTY_ENEMY2: u32 = 0x88;
+/// Battle format word of the EventBattleCall: 0 = single wild, bit0 = trainer, 0x100 = DOUBLE (VERIFIED LIVE: a
+/// real 2v2 started with the partner's Pokémon), 0x400 = horde (5 foes, VERIFIED LIVE).
+/// enemy trainer data pointer slots of the battle event (VERIFIED LIVE: a trainer double only runs when the
+/// second slot points at a trainer too; with it left empty the game branches to 0 at the intro)
+const EV_TRAINER_ENEMY: u32 = 0xA0;
+const EV_TRAINER_ENEMY2: u32 = 0xA4;
+const EV_FORMAT: u32 = 0x30;
+const EV_FORMAT_DOUBLE: u32 = 0x100;
 const ORAS_MOVEMODEL_VTABLE: u32 = 0x005D_F370;
 const ORAS_MOVEMODEL_STRIDE: u32 = 0xAB0;
 
@@ -187,6 +226,8 @@ pub struct SampledWorld {
     team_ptr: Option<u32>,
     camera: Option<WorldCamera>,
     active_npcs: Vec<u32>,
+    /// the running `field::EventBattleCall` (None outside battles)
+    battle_event: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -219,6 +260,34 @@ struct SmoothedRemote {
     z: f32,
     yaw: f32,
     last_packet: Instant,
+    /// position of the last distinct packet, when it arrived and the velocity measured from it
+    pkt_pos: [f32; 3],
+    pkt_at: Instant,
+    vel: [f32; 3],
+}
+
+/// Dead-reckoning target for a remote player: last packet position pushed forward along the
+/// measured velocity, but never longer than `EXTRAPOLATION_MAX` (packets come every 50 ms, so a
+/// longer gap means the partner stopped / lagged and we must not overshoot).
+const EXTRAPOLATION_MAX: f32 = 0.12;
+
+fn extrapolate_target(pos: [f32; 3], vel: [f32; 3], since_packet: f32) -> [f32; 3] {
+    let t = since_packet.clamp(0.0, EXTRAPOLATION_MAX);
+    [pos[0] + vel[0] * t, pos[1] + vel[1] * t, pos[2] + vel[2] * t]
+}
+
+/// Updates the measured velocity when a new, distinct packet position arrives.
+fn measure_velocity(prev_vel: [f32; 3], prev_pos: [f32; 3], new_pos: [f32; 3], dt: f32, speed: f32) -> [f32; 3] {
+    if speed <= 0.0 || dt <= 0.0 {
+        return [0.0; 3];
+    }
+    let dt = dt.clamp(0.02, 0.5);
+    let raw = [(new_pos[0] - prev_pos[0]) / dt, (new_pos[1] - prev_pos[1]) / dt, (new_pos[2] - prev_pos[2]) / dt];
+    [
+        prev_vel[0] * 0.4 + raw[0] * 0.6,
+        prev_vel[1] * 0.4 + raw[1] * 0.6,
+        prev_vel[2] * 0.4 + raw[2] * 0.6,
+    ]
 }
 
 #[derive(Debug, Clone)]
@@ -236,6 +305,12 @@ pub struct RenderPeer {
     pub in_cutscene: bool,
     pub is_leader: bool,
     pub party_count: u8,
+    /// 0 = boy, 1 = girl, 255 = unknown (announced by the partner)
+    pub gender: u8,
+    /// the real 3D model of this peer is drawn by the GPU: where (feet, head) on the top screen, in NDC (right, up)
+    pub ghost_screen: Option<([f32; 2], [f32; 2])>,
+    /// this peer sends 3D poses: the flat overlay avatar is never drawn for it (the model may blink, the 2D fallback must not show)
+    pub ghost_capable: bool,
 }
 
 #[allow(dead_code)]
@@ -295,9 +370,24 @@ pub struct CoopRuntime {
     peer_cutscenes: HashMap<Mac, (bool, Instant)>,
     last_leader_zone: Option<u16>,
     was_in_battle: bool,
+    /// last team pointer seen while the GameManager was readable: during a real battle the
+    /// GameManager slot is not valid any more (`GM:no`, party 0), the battle is then recognised with it
+    last_team_ptr: Option<u32>,
     pending_warp: Option<PendingWarp>,
     warp_paused_by_cutscene: bool,
     last_warp_applied: Instant,
+    /// real zone change machinery (guest-call of the game's own MapChange event), see coop_warp.rs
+    warp_driver: warp::WarpDriver,
+    warp_request: Option<warp::WarpTarget>,
+    warp_gate: bool,
+    /// WARPGUARD: may this player be sent there? see coop_access.rs
+    access: access::AccessGuard,
+    /// teammate -> (zone, verdict of `can_warp_to` for their position)
+    warp_verdicts: HashMap<Mac, (u16, Result<(), access::Raison>)>,
+    /// zone the leader has been seen in + since when (fallback follow when a ZoneWarp event was missed)
+    leader_zone_seen: Option<(u16, Instant)>,
+    /// last time the local party was readable and non empty (the party reads 0 for a few frames in the middle of a map change)
+    last_party_seen: Instant,
     battle_double_applied: bool,
     status_banner: Option<(String, Instant)>,
     lan_socket: Option<UdpSocket>,
@@ -305,6 +395,15 @@ pub struct CoopRuntime {
     last_lan_beacon: Instant,
     started_at: Instant,
     pub(crate) social: social::SocialState,
+    pub(crate) pvp: pvp::PvpState,
+    pub(crate) linktrade: linktrade::LinkTradeState,
+    pub(crate) spectate: spectate::SpectateState,
+    /// BATTLE2: shared wild / trainer battles (see coop_battle.rs)
+    pub(crate) battle2: battle2::Battle2State,
+    /// BLUEORB_GHOST3D: the partner drawn as the real 3D protagonist
+    pub(crate) ghost: ghost3d::GhostLink,
+    /// BLUEORB_SKIN_V1: models of the `skins` folder
+    pub(crate) skins: skins::Skins,
 }
 
 impl CoopRuntime {
@@ -342,9 +441,17 @@ impl CoopRuntime {
             peer_cutscenes: HashMap::new(),
             last_leader_zone: None,
             was_in_battle: false,
+            last_team_ptr: None,
             pending_warp: None,
             warp_paused_by_cutscene: false,
             last_warp_applied: now - Duration::from_secs(10),
+            warp_driver: warp::WarpDriver::default(),
+            warp_request: None,
+            warp_gate: false,
+            access: access::AccessGuard::default(),
+            warp_verdicts: HashMap::new(),
+            leader_zone_seen: None,
+            last_party_seen: now - Duration::from_secs(60),
             battle_double_applied: false,
             status_banner: None,
             lan_socket: None,
@@ -352,6 +459,12 @@ impl CoopRuntime {
             last_lan_beacon: now - Duration::from_secs(5),
             started_at: now,
             social: social::SocialState::new(),
+            pvp: pvp::PvpState::default(),
+            linktrade: linktrade::LinkTradeState::default(),
+            spectate: spectate::SpectateState::new(),
+            battle2: battle2::Battle2State::default(),
+            ghost: ghost3d::GhostLink::default(),
+            skins: skins::Skins::default(),
         }
     }
 
@@ -364,7 +477,12 @@ impl CoopRuntime {
         self.local_party_count = 0;
         self.local_in_cutscene = false;
         self.last_leader_zone = None;
+        // the guest-call block lives in the old System: forget it
+        self.warp_driver = warp::WarpDriver::default();
+        self.warp_request = None;
+        self.leader_zone_seen = None;
         self.was_in_battle = false;
+        self.last_team_ptr = None;
         self.models_offset_hint = 0x369C;
         self.models_base_hint = None;
         self.last_known_zone = None;
@@ -373,24 +491,33 @@ impl CoopRuntime {
         self.last_diag = "reset".to_owned();
         self.pending_warp = None;
         self.warp_paused_by_cutscene = false;
+        self.warp_gate = false;
+        self.warp_verdicts.clear();
         self.battle_double_applied = false;
         self.leader_in_battle = false;
         self.status_banner = None;
         self.social.reset_game();
+        self.pvp.reset_game();
+        self.linktrade.reset_game();
+        self.spectate.reset_game();
+        self.battle2.reset_game();
+        self.ghost = ghost3d::GhostLink::default();
+        zakuro_gpu::ghost::set_enabled(false);
     }
 
     pub fn tutorial_unlocked(&self, settings: &Settings) -> bool {
         is_tutorial_unlocked(self.local_party_count, settings.coop_force_unlock)
     }
 
+    /// who "TP to Chef / Mate" goes to
+    fn manual_warp_target(&self) -> Option<Mac> {
+        self.leader_mac.filter(|_| !self.local_is_leader).or_else(|| self.smoothed.keys().next().copied())
+    }
+
     /// Manually queues a teleport to the Chef/Leader (or to the teammate if you are the Chef).
     pub fn request_manual_warp(&mut self) {
-        if let Some(l_mac) = self.leader_mac.filter(|_| !self.local_is_leader) {
-            self.request_warp_to_peer(l_mac);
-            return;
-        }
-        if let Some((&peer_mac, _)) = self.smoothed.iter().next() {
-            self.request_warp_to_peer(peer_mac);
+        if let Some(mac) = self.manual_warp_target() {
+            self.request_warp_to_peer(mac);
         } else {
             self.set_banner("No teammate connected with position data yet.");
         }
@@ -409,6 +536,11 @@ impl CoopRuntime {
             ));
             return;
         }
+        // known refusal: say why at once (the final check is in `drive_warp`)
+        if let Some(raison) = self.warp_refusal(&target_mac) {
+            self.set_banner(raison.to_string());
+            return;
+        }
         self.pending_warp = Some(PendingWarp {
             zone_id: remote.presence.zone_id,
             x: remote.presence.x,
@@ -423,6 +555,33 @@ impl CoopRuntime {
         ));
     }
 
+    /// Runs the real map change machinery of a pending follow-the-leader warp. Call once per frame right after
+    /// `sample_game`, with the whole `System` (guest calls need the kernel, not just memory).
+    pub fn drive_warp(&mut self, system: &mut zakuro_core::System) {
+        let was_busy = self.warp_driver.busy();
+        self.warp_driver.tick(system);
+        self.refresh_access(system);
+        if let Some(req) = self.warp_request.take() {
+            if self.battle2.busy() || self.pvp.active() || self.linktrade.active() {
+                self.set_banner("Téléportation impossible pendant un combat partagé ou un échange.");
+            } else if self.warp_gate && !self.warp_driver.busy() && !warp::event_active(system) {
+                // every teleport (TP buttons, automatic follow) goes through here
+                if let Err(raison) = self.can_warp_to(system, req.zone, req.pos) {
+                    log::info!("coop access: teleport to zone {} refused: {raison:?}", req.zone);
+                    self.pending_warp = None;
+                    self.set_banner(raison.to_string());
+                } else if !self.warp_driver.begin(system, req) {
+                    self.set_banner("Teleport could not start (game busy).");
+                }
+            }
+        }
+        if was_busy && !self.warp_driver.busy() {
+            if let Some(Err(why)) = self.warp_driver.last_result {
+                self.set_banner(format!("Teleport failed: {why}"));
+            }
+        }
+    }
+
     fn set_banner(&mut self, msg: impl Into<String>) {
         self.status_banner = Some((msg.into(), Instant::now()));
     }
@@ -435,7 +594,7 @@ impl CoopRuntime {
         room: Option<&Connection>,
         settings: &Settings,
     ) {
-        let sampled = sample_oras_world(
+        let mut sampled = sample_oras_world(
             memory,
             &mut self.gm_slot_hint,
             &mut self.models_offset_hint,
@@ -449,6 +608,15 @@ impl CoopRuntime {
             settings.coop_avatar_style,
         );
 
+        // In a real battle the GameManager is gone from its slot: fall back to the remembered team pointer
+        if let Some(w) = sampled.as_mut() {
+            if let Some(tp) = w.team_ptr {
+                self.last_team_ptr = Some(tp);
+            }
+            if !w.presence.in_battle && battle_module_active(memory) {
+                w.presence.in_battle = true;
+            }
+        }
         if let Some(conn) = room {
             self.leader_mac = conn.leader();
             self.local_is_leader = conn.is_leader();
@@ -456,10 +624,11 @@ impl CoopRuntime {
             for (from, event) in conn.drain_coop() {
                 match event {
                     CoopEvent::ZoneWarp { zone_id, x, y, z, .. } => {
+                        log::info!("coop warp: ZoneWarp received zone={zone_id} from_leader={} local_leader={} follow={} mode={}", self.leader_mac == Some(from), self.local_is_leader, settings.coop_auto_follow, settings.coop_mode);
                         let from_leader = self.leader_mac == Some(from);
                         if from_leader
                             && !self.local_is_leader
-                            && settings.coop_follow_leader
+                            && settings.coop_auto_follow
                             && settings.coop_mode
                             && (1..536).contains(&zone_id)
                         {
@@ -485,7 +654,7 @@ impl CoopRuntime {
                             self.set_banner(format!(
                                 "Chef entered a {kind} Battle (Zone {zone_id})!"
                             ));
-                            if !self.local_is_leader && settings.coop_follow_leader && settings.coop_mode {
+                            if !self.local_is_leader && settings.coop_auto_follow && settings.coop_mode {
                                 if let Some(remote) = self.smoothed.get(&from) {
                                     if self
                                         .last_sample
@@ -514,8 +683,24 @@ impl CoopRuntime {
                     CoopEvent::CutsceneState(active) => {
                         self.peer_cutscenes.insert(from, (active, Instant::now()));
                     }
+                    ev @ CoopEvent::Pvp { .. } => self.pvp_event(from, ev, conn),
+                    ev @ CoopEvent::LinkTrade { .. } => self.trade_event(from, ev, conn),
                     CoopEvent::PartySync { party_count, mons } => {
                         self.peer_parties.insert(from, (party_count, mons));
+                    }
+                    ev @ CoopEvent::Battle2 { .. } => self.battle2_event(from, ev, conn, settings),
+                    ev @ (CoopEvent::BattleInfo { .. }
+                    | CoopEvent::SpectateRequest { .. }
+                    | CoopEvent::SpectateFrame { .. }) => self.spectate_event(from, ev, conn),
+                    CoopEvent::GhostPose { zone, gender, key, draws } => {
+                        self.ghost.on_event(from, zone, gender, key, draws);
+                    }
+                    ev @ (CoopEvent::Skin { .. } | CoopEvent::SkinList { .. } | CoopEvent::SkinGet { .. } | CoopEvent::SkinPart { .. }) => {
+                        self.skins.on_event(from, ev, &settings.skin);
+                    }
+                    CoopEvent::GhostMeshReq { to, id } => self.ghost.on_mesh_req(from, to, id, conn.mac()),
+                    CoopEvent::GhostMeshChunk { to, id, index, total, data } => {
+                        self.ghost.on_mesh_chunk(from, to, id, index, total, data, conn.mac());
                     }
                     other => social_events.push((from, other)),
                 }
@@ -533,8 +718,29 @@ impl CoopRuntime {
 
         self.warp_paused_by_cutscene = false;
 
+        // BLUEORB_GHOST3D: capture the local player's pose, show the partner's (zero cost without a partner)
+        let fighting = sampled.as_ref().is_some_and(|w| w.presence.in_battle) || self.battle2.busy() || self.pvp.active() || self.linktrade.active();
+        self.skins.frame(&settings.skin, settings.skin_share, fighting, &self.ghost.slot_macs(), room); // BLUEORB_SKIN_V1
+        self.ghost.frame(
+            memory,
+            room,
+            sampled.as_ref().map(|w| {
+                (
+                    w.presence.zone_id,
+                    [w.presence.x, w.presence.y, w.presence.z],
+                    w.in_overworld,
+                    w.presence.in_battle,
+                    w.in_cutscene,
+                )
+            }),
+            settings.coop_enabled,
+        );
+
         if let Some(world) = &sampled {
             self.local_party_count = world.party_count;
+            if world.party_count >= 1 {
+                self.last_party_seen = Instant::now();
+            }
             let unlocked = self.tutorial_unlocked(settings);
 
             // Track local cutscene edges so warp & solo-battle guards know when an event just ended
@@ -577,7 +783,7 @@ impl CoopRuntime {
                 }
 
                 if unlocked && self.local_is_leader {
-                    if !self.was_in_battle && world.presence.in_battle {
+                    if !self.was_in_battle && world.presence.in_battle && !self.pvp.active() && !self.linktrade.active() {
                         conn.send_coop(CoopEvent::BattleStart {
                             zone_id: world.presence.zone_id,
                             is_trainer: false,
@@ -590,6 +796,8 @@ impl CoopRuntime {
                     if !sync_blocked && world.in_overworld && (1..536).contains(&world.presence.zone_id) {
                         if self.last_leader_zone != Some(world.presence.zone_id) {
                             if self.last_leader_zone.is_some() {
+                                log::info!("coop warp: leader sends ZoneWarp zone={}", world.presence.zone_id);
+                                log::info!("coop warp: leader sends ZoneWarp zone={}", world.presence.zone_id);
                                 conn.send_coop(CoopEvent::ZoneWarp {
                                     zone_id: world.presence.zone_id,
                                     x: world.presence.x,
@@ -601,15 +809,62 @@ impl CoopRuntime {
                             self.last_leader_zone = Some(world.presence.zone_id);
                         }
                     }
-                } else {
+                } else if !self.local_is_leader {
+                    // (a blip of `unlocked` while the party cannot be read mid map-change must NOT forget the leader's zone,
+                    // else the zone change is never announced)
                     self.last_leader_zone = None;
                 }
             }
 
+            self.warp_gate = warp::may_inject(world.in_overworld, world.presence.in_battle, world.in_cutscene, false, false);
+
+            // Fallback follow: when the leader has been in another zone for a while (ZoneWarp event missed, late join ...)
+            if let (Some(_), Some(l_mac)) = (room, self.leader_mac) {
+                let leader_zone = self
+                    .smoothed
+                    .get(&l_mac)
+                    .filter(|r| !r.presence.in_battle && (1..536).contains(&r.presence.zone_id))
+                    .map(|r| r.presence.zone_id);
+                match leader_zone {
+                    Some(z) if self.leader_zone_seen.map(|(seen, _)| seen) != Some(z) => {
+                        self.leader_zone_seen = Some((z, Instant::now()));
+                    }
+                    None => self.leader_zone_seen = None,
+                    _ => {}
+                }
+                if let Some((z, since)) = self.leader_zone_seen {
+                    if !self.local_is_leader
+                        && settings.coop_auto_follow
+                        && settings.coop_mode
+                        && unlocked
+                        && !self.leader_in_battle
+                        && !sync_blocked
+                        && self.pending_warp.is_none()
+                        && since.elapsed() >= Duration::from_secs(4)
+                        && world.presence.zone_id != z
+                        && self.warp_refusal(&l_mac).is_none()
+                    {
+                        if let Some(r) = self.smoothed.get(&l_mac) {
+                            self.pending_warp = Some(PendingWarp {
+                                zone_id: z,
+                                x: r.x,
+                                y: r.y,
+                                z: r.z,
+                                manual: false,
+                                issued_at: Instant::now(),
+                            });
+                        }
+                    }
+                }
+            } else {
+                self.leader_zone_seen = None;
+            }
+
             // Execute Auto-TP when unlocked & cutscenes clear; manual TP executes whenever local player is free in overworld
-            if world.in_overworld {
+            // (never during a link trade: it moves both players itself)
+            if world.in_overworld && !self.linktrade.active() {
                 if let Some(mut warp) = self.pending_warp.clone() {
-                    let allowed = warp.manual || unlocked;
+                    let allowed = warp.manual || unlocked || self.last_party_seen.elapsed() < Duration::from_secs(15);
                     let blocked = if warp.manual {
                         world.in_cutscene
                     } else {
@@ -625,51 +880,48 @@ impl CoopRuntime {
                         self.pending_warp = Some(warp);
                     } else if warp.issued_at.elapsed() > WARP_ACTIVE_TIMEOUT {
                         self.pending_warp = None;
-                    } else if world.presence.zone_id != warp.zone_id {
+                    } else if warp::warp_needed(
+                        world.presence.zone_id,
+                        [world.presence.x, world.presence.y, world.presence.z],
+                        warp.zone_id,
+                        [warp.x, warp.y, warp.z],
+                    ) {
+                        // real zone change: the game's own EventMapChangeTeleport, injected by `drive_warp` (needs `System`)
                         if self.last_warp_applied.elapsed() >= WARP_RETRY_COOLDOWN
-                            && trigger_map_warp(memory, world.map_mgr, warp.zone_id)
+                            && !self.warp_driver.busy()
+                            && self.warp_request.is_none()
+                            && self.warp_gate
                         {
+                            log::info!("coop warp: request zone={} pos=({:.0},{:.0},{:.0})", warp.zone_id, warp.x, warp.y, warp.z);
+                            log::info!("coop warp: request zone={} pos=({:.0},{:.0},{:.0})", warp.zone_id, warp.x, warp.y, warp.z);
+                            self.warp_request = Some(warp::WarpTarget {
+                                zone: warp.zone_id,
+                                pos: [warp.x, warp.y, warp.z],
+                                dir: 1,
+                            });
                             self.last_warp_applied = Instant::now();
                         }
-                    } else if let Some(player_slot) = world.player_slot {
-                        if is_next_map_idle(memory, world.map_mgr) {
-                            teleport_player_coords(memory, player_slot, [warp.x + 18.0, warp.y, warp.z]);
-                            self.pending_warp = None;
-                            self.set_banner(format!("Teleported to Zone {}!", warp.zone_id));
-                        }
-                    } else if warp.manual {
+                    } else {
                         self.pending_warp = None;
-                        self.set_banner("Already in the same zone — waiting for local player model telemetry.");
+                        self.set_banner(format!("Teleported to Zone {}!", warp.zone_id));
                     }
                 }
             }
 
             // Social Co-op (requests, trades, partner ally in Co-op Double Battles)
-            let recent_scripted_social =
-                world.in_cutscene || self.last_cutscene_ended_at.elapsed() < SOLO_SCRIPTED_BATTLE_WINDOW;
-            self.social_frame(memory, room, settings, Some(world), recent_scripted_social);
+            // BATTLE2 first: it puts the partner's ally into the battle setup, social_frame takes it out afterwards
+            self.battle2_frame(memory, room, settings, Some(world));
+            self.social_frame(memory, room, settings, Some(world));
 
-            // Battle transition & Solo/Scripted-Battle-Safe 2v2 Double Battle upgrade
             if !world.presence.in_battle {
                 self.battle_double_applied = false;
-            } else if unlocked
-                && settings.coop_mode
-                && settings.coop_double_battle
-                && room.is_some()
-                && !self.battle_double_applied
-            {
-                if let Some(team_ptr) = world.team_ptr {
-                    let healthy_count = world.party_mons.iter().filter(|m| m.hp > 0).count() as u8;
-                    let recent_scripted = world.in_cutscene
-                        || self.last_cutscene_ended_at.elapsed() < SOLO_SCRIPTED_BATTLE_WINDOW;
-                    if try_upgrade_battle_to_double(memory, team_ptr, healthy_count, recent_scripted) {
-                        self.battle_double_applied = true;
-                        self.set_banner("Co-op Double Battle (2v2) Activated — Real Save Kept!");
-                    }
-                }
             }
 
             self.was_in_battle = world.presence.in_battle;
+
+            // Spectating: announce the local battle (wild / trainer) and serve the viewers
+            let battle_kind = self.spectate_battle_kind(memory, world.presence.in_battle, world.battle_event);
+            self.spectate_tick(room, world.presence.in_battle, battle_kind);
 
             // Optional real 3D in-game MoveModel NPC sync for Player 2
             let synced_peer = if self.native_3d_npc_sync && world.in_overworld && !world.in_cutscene && !world.active_npcs.is_empty() {
@@ -735,7 +987,9 @@ impl CoopRuntime {
                 self.native_npc_peer = None;
             }
         } else {
-            self.social_frame(memory, room, settings, None, false);
+            self.battle2_frame(memory, room, settings, None);
+            self.social_frame(memory, room, settings, None);
+            self.spectate_tick(room, false, spectate::BattleKind::Unknown);
             restore_hijacked_npc(memory, &mut self.hijacked_npc);
             self.native_npc_peer = None;
             if let (Some(conn), true) = (room, self.last_sample.is_none()) {
@@ -756,7 +1010,7 @@ impl CoopRuntime {
         }
 
         if let Some((_, at)) = &self.status_banner {
-            if at.elapsed() > Duration::from_secs(6) {
+            if at.elapsed() > Duration::from_secs(3) {
                 self.status_banner = None;
             }
         }
@@ -776,6 +1030,7 @@ impl CoopRuntime {
         let now = Instant::now();
         let dt = (now - self.last_tick).as_secs_f32().clamp(0.001, 0.05);
         self.last_tick = now;
+        self.spectate_poll(room);
 
         if let Some((room_name, tcp_port, members)) = hosting_name {
             if self.last_lan_beacon.elapsed() >= Duration::from_millis(1400) {
@@ -814,25 +1069,41 @@ impl CoopRuntime {
 
             let remotes = conn.remote_players();
             let mut active_macs = Vec::with_capacity(remotes.len());
-            let alpha = 1.0 - (-dt * 14.0).exp();
+            let alpha = 1.0 - (-dt * 18.0).exp();
             for RemotePlayer { mac, nickname, presence } in remotes {
                 active_macs.push(mac);
+                let pos = [presence.x, presence.y, presence.z];
                 match self.smoothed.get_mut(&mac) {
                     Some(entry) => {
-                        let dx = presence.x - entry.x;
-                        let dy = presence.y - entry.y;
-                        let dz = presence.z - entry.z;
-                        let dist_sq = dx * dx + dy * dy + dz * dz;
+                        let moved = pos != entry.pkt_pos;
                         let zone_changed = entry.presence.zone_id != presence.zone_id;
-                        if zone_changed || dist_sq > 120.0 * 120.0 {
-                            entry.x = presence.x;
-                            entry.y = presence.y;
-                            entry.z = presence.z;
+                        let jump_sq = {
+                            let d = [pos[0] - entry.pkt_pos[0], pos[1] - entry.pkt_pos[1], pos[2] - entry.pkt_pos[2]];
+                            d[0] * d[0] + d[1] * d[1] + d[2] * d[2]
+                        };
+                        let teleported = zone_changed || jump_sq > 60.0 * 60.0;
+                        if moved {
+                            let dt_pkt = entry.pkt_at.elapsed().as_secs_f32();
+                            entry.vel = if teleported {
+                                [0.0; 3]
+                            } else {
+                                measure_velocity(entry.vel, entry.pkt_pos, pos, dt_pkt, presence.speed)
+                            };
+                            entry.pkt_pos = pos;
+                            entry.pkt_at = now;
+                        } else if entry.pkt_at.elapsed().as_secs_f32() > EXTRAPOLATION_MAX || presence.speed <= 0.0 {
+                            entry.vel = [0.0; 3];
+                        }
+                        if teleported {
+                            entry.x = pos[0];
+                            entry.y = pos[1];
+                            entry.z = pos[2];
                             entry.yaw = presence.yaw;
                         } else {
-                            entry.x += dx * alpha;
-                            entry.y += dy * alpha;
-                            entry.z += dz * alpha;
+                            let target = extrapolate_target(pos, entry.vel, entry.pkt_at.elapsed().as_secs_f32());
+                            entry.x += (target[0] - entry.x) * alpha;
+                            entry.y += (target[1] - entry.y) * alpha;
+                            entry.z += (target[2] - entry.z) * alpha;
                             let diff = wrap_angle(presence.yaw - entry.yaw);
                             entry.yaw = wrap_angle(entry.yaw + diff * alpha);
                         }
@@ -851,6 +1122,9 @@ impl CoopRuntime {
                                 yaw: presence.yaw,
                                 presence,
                                 last_packet: now,
+                                pkt_pos: pos,
+                                pkt_at: now,
+                                vel: [0.0; 3],
                             },
                         );
                     }
@@ -899,6 +1173,9 @@ impl CoopRuntime {
                     in_cutscene,
                     is_leader: self.leader_mac == Some(*mac),
                     party_count: p_count,
+                    gender: self.ghost.peer_gender(mac),
+                    ghost_screen: self.ghost.peer_screen(mac, GHOST_HEAD_HEIGHT),
+                    ghost_capable: self.ghost.peer_capable(mac),
                 }
             })
             .collect();
@@ -938,6 +1215,9 @@ impl CoopRuntime {
                 in_cutscene: false,
                 is_leader: false,
                 party_count: 2,
+                gender: 255,
+                ghost_screen: None,
+                ghost_capable: false,
             });
         }
 
@@ -1146,11 +1426,33 @@ pub fn render_overworld_coop(ctx: &egui::Context, top_rect: Rect, frame: &CoopFr
             if peer.zone_id != local_zone {
                 continue;
             }
-            let dist_tiles = ((peer.x - frame.local_pos[0]).hypot(peer.z - frame.local_pos[2])) / 18.0;
-            if let Some((feet_px, cam_depth)) = project_point(&cam, [peer.x, peer.y, peer.z], top_rect, frame.aspect_scale) {
+            if let Some((_feet_ndc, head_ndc)) = peer.ghost_screen {
+                // the real 3D model is drawn by the GPU; its label is projected with the very camera the game draws with
+                let to_px = |n: [f32; 2]| {
+                    Pos2::new(
+                        top_rect.left() + (n[0] * frame.aspect_scale * 0.5 + 0.5) * top_rect.width(),
+                        top_rect.top() + (0.5 - n[1] * 0.5) * top_rect.height(),
+                    )
+                };
+                if settings.coop_show_names {
+                    let head = to_px(head_ndc);
+                    if top_rect.contains(head) {
+                        paint_nameplate(&clipped, Pos2::new(head.x, head.y - 12.0), peer);
+                    }
+                }
+                continue;
+            }
+            if peer.ghost_capable {
+                // 3D peer whose model is not on screen this instant: show nothing rather than the flat 2D avatar
+                continue;
+            }
+            let [wx, wy, wz] = [peer.x, peer.y, peer.z];
+            let head_y = 18.0;
+            let dist_tiles = ((wx - frame.local_pos[0]).hypot(wz - frame.local_pos[2])) / 18.0;
+            if let Some((feet_px, cam_depth)) = project_point(&cam, [wx, wy, wz], top_rect, frame.aspect_scale) {
                 let inside = top_rect.expand(-12.0).contains(feet_px);
                 if inside {
-                    let head_px = project_point(&cam, [peer.x, peer.y + 18.0, peer.z], top_rect, frame.aspect_scale)
+                    let head_px = project_point(&cam, [wx, wy + head_y, wz], top_rect, frame.aspect_scale)
                         .map(|(p, _)| p);
                     draw_list.push((cam_depth, peer, feet_px, head_px));
                 } else {
@@ -1219,8 +1521,8 @@ pub fn render_overworld_coop(ctx: &egui::Context, top_rect: Rect, frame: &CoopFr
             1 => "..",
             _ => "...",
         };
-        let bw = (top_rect.width() * 0.68).clamp(240.0, 440.0);
-        let bpos = Pos2::new(top_rect.center().x - bw * 0.5, top_rect.top() + 14.0);
+        let bw = (top_rect.width() * 0.5).clamp(110.0, 230.0);
+        let bpos = Pos2::new(top_rect.left() + 6.0, top_rect.top() + 6.0);
         egui::Area::new(egui::Id::new("blueorb_coop_cutscene_wait"))
             .order(egui::Order::Foreground)
             .fixed_pos(bpos)
@@ -1236,21 +1538,15 @@ pub fn render_overworld_coop(ctx: &egui::Context, top_rect: Rect, frame: &CoopFr
                         ui.vertical_centered(|ui| {
                             ui.label(
                                 RichText::new(format!("Waiting for {names} to finish cutscene{dots}"))
-                                    .size(12.5)
-                                    .strong()
+                                    .size(9.0)
                                     .color(Color32::from_rgb(255, 228, 138)),
-                            );
-                            ui.label(
-                                RichText::new("Please wait — Co-op sync resumes automatically once both players are ready.")
-                                    .size(10.5)
-                                    .color(Color32::from_rgb(212, 226, 246)),
                             );
                         });
                     });
             });
     } else if frame.local_in_cutscene && frame.warp_paused_by_cutscene {
-        let bw = (top_rect.width() * 0.62).clamp(210.0, 390.0);
-        let bpos = Pos2::new(top_rect.center().x - bw * 0.5, top_rect.top() + 10.0);
+        let bw = (top_rect.width() * 0.5).clamp(110.0, 230.0);
+        let bpos = Pos2::new(top_rect.left() + 6.0, top_rect.top() + 6.0);
         egui::Area::new(egui::Id::new("blueorb_coop_cutscene_local"))
             .order(egui::Order::Foreground)
             .fixed_pos(bpos)
@@ -1265,36 +1561,37 @@ pub fn render_overworld_coop(ctx: &egui::Context, top_rect: Rect, frame: &CoopFr
                         ui.set_width(bw - 20.0);
                         ui.centered_and_justified(|ui| {
                             ui.label(
-                                RichText::new("Cutscene active — Teleport to Chef paused until cutscene ends")
-                                    .size(10.8)
+                                RichText::new("Cutscene — téléportation en pause")
+                                    .size(9.0)
                                     .color(Color32::from_rgb(220, 238, 255)),
                             );
                         });
                     });
             });
     } else if let Some(banner_text) = &frame.banner {
-        let bw = (top_rect.width() * 0.72).clamp(200.0, 420.0);
-        let bpos = Pos2::new(top_rect.center().x - bw * 0.5, top_rect.top() + 10.0);
+        let bw = (top_rect.width() * 0.5).clamp(110.0, 230.0);
+        let bpos = Pos2::new(top_rect.left() + 6.0, top_rect.top() + 6.0);
         egui::Area::new(egui::Id::new("blueorb_coop_banner"))
             .order(egui::Order::Foreground)
             .fixed_pos(bpos)
             .interactable(false)
             .show(ctx, |ui| {
                 egui::Frame::NONE
-                    .fill(Color32::from_rgba_unmultiplied(12, 24, 46, 224))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(108, 192, 255)))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::symmetric(12, 6))
+                    .fill(Color32::from_rgba_unmultiplied(12, 24, 46, 170))
+                    .stroke(Stroke::new(0.8, Color32::from_rgba_unmultiplied(108, 192, 255, 140)))
+                    .corner_radius(CornerRadius::same(5))
+                    .inner_margin(Margin::symmetric(6, 2))
                     .show(ui, |ui| {
-                        ui.set_width(bw - 24.0);
-                        ui.centered_and_justified(|ui| {
-                            ui.label(RichText::new(banner_text).size(11.5).strong().color(Color32::from_rgb(232, 244, 255)));
+                        ui.set_max_width(bw - 12.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(banner_text).size(9.0).color(Color32::from_rgb(232, 244, 255)));
                         });
                     });
             });
     }
 
-    if settings.coop_show_hud && (frame.room_connected || !frame.peers.is_empty()) {
+    // the big "Room Open" HUD box is gone: that info lives in the F4 menu only
+    if false && settings.coop_show_hud && (frame.room_connected || !frame.peers.is_empty()) {
         let hud_w = 226.0_f32.min((top_rect.width() * 0.44).max(176.0));
         let hud_pos = Pos2::new(top_rect.right() - hud_w - 10.0, top_rect.top() + 10.0);
         let remote_members: Vec<_> = frame.room_members.iter().filter(|m| !m.3).collect();
@@ -1376,7 +1673,7 @@ pub fn render_overworld_coop(ctx: &egui::Context, top_rect: Rect, frame: &CoopFr
                         }
                         ui.add_space(3.0);
                         if !frame.peers.is_empty() {
-                            for peer in frame.peers.iter().take(4) {
+                            for peer in frame.peers.iter().take(COOP_MAX_PLAYERS) {
                                 let pal = avatar_palette(peer.avatar_style);
                                 let same_zone = frame.local_zone.is_some_and(|lz| lz > 0 && lz == peer.zone_id);
                                 ui.horizontal(|ui| {
@@ -1421,7 +1718,7 @@ pub fn render_overworld_coop(ctx: &egui::Context, top_rect: Rect, frame: &CoopFr
                                 });
                             }
                         } else {
-                            for (nick, _, is_chef, _) in remote_members.into_iter().take(4) {
+                            for (nick, _, is_chef, _) in remote_members.into_iter().take(COOP_MAX_PLAYERS) {
                                 let label = if *is_chef {
                                     format!("[Chef] {nick}")
                                 } else {
@@ -1567,6 +1864,21 @@ fn paint_world_avatar(
         painter.circle_filled(Pos2::new(head_c.x + look_x * 0.6 + eye_sep, eye_y), er, outline);
     }
 
+    if peer.gender == 1 {
+        // girl look (May): brown hair framing the face, a bandana and a ponytail
+        let hair = Color32::from_rgb(112, 66, 38);
+        let bandana = Color32::from_rgb(214, 54, 62);
+        for side in [-1.0f32, 1.0] {
+            let lock = Rect::from_center_size(
+                Pos2::new(head_c.x + side * head_r * 0.98, head_c.y + head_r * 0.28),
+                Vec2::new((head_r * 0.34).max(2.0), head_r * 1.15),
+            );
+            painter.rect_filled(lock, CornerRadius::same(2), hair);
+        }
+        painter.circle_filled(Pos2::new(head_c.x - rel_yaw.sin() * head_r * 0.9, head_c.y + head_r * 0.55), head_r * 0.42, hair);
+        painter.with_clip_rect(cap_clip).circle_filled(head_c, head_r * 1.06, bandana);
+    }
+
     if show_name {
         paint_nameplate(painter, Pos2::new(head_c.x, head_c.y - head_r - 16.0), peer);
     }
@@ -1671,6 +1983,9 @@ pub fn paint_mini_avatar(painter: &egui::Painter, center: Pos2, style_idx: u8) {
         in_cutscene: false,
         is_leader: false,
         party_count: 0,
+        gender: 255,
+        ghost_screen: None,
+        ghost_capable: false,
     };
     paint_world_avatar(
         painter,
@@ -1700,6 +2015,7 @@ pub fn draw_multiplayer_window(
         .open(&mut win_open)
         .default_width(450.0)
         .resizable(true)
+        .vscroll(true)
         .show(ctx, |ui| {
             ui.label(
                 RichText::new(
@@ -1822,13 +2138,20 @@ pub fn draw_multiplayer_window(
                                     if ui.button(leave).clicked() {
                                         actions.push(Action::LeaveRoom);
                                     }
-                                    if room_conn.is_some_and(|c| c.members().len() > 1) {
+                                    // BLUEORB_FOUR_V1: with 3+ players the Chef has no single "mate": each member card has its own TP button
+                                    if room_conn.is_some_and(|c| c.members().len() > 1 && (c.members().len() == 2 || !c.is_leader())) {
                                         let lbl = if room_conn.is_some_and(|c| !c.is_leader()) {
                                             "TP to Chef"
                                         } else {
                                             "TP to Mate"
                                         };
-                                        if ui.button(lbl).clicked() {
+                                        let refusal = coop.manual_warp_target().and_then(|m| coop.warp_refusal(&m));
+                                        let tp = ui.add_enabled(refusal.is_none(), egui::Button::new(lbl));
+                                        let tp = match refusal {
+                                            Some(r) => tp.on_disabled_hover_text(r.to_string()),
+                                            None => tp,
+                                        };
+                                        if tp.clicked() {
                                             actions.push(Action::TeleportToLeader);
                                         }
                                     }
@@ -1871,48 +2194,106 @@ pub fn draw_multiplayer_window(
                                 ui.label(RichText::new(conn_txt).size(12.0).strong().color(conn_col));
                                 ui.add_space(4.0);
                                 let local_zone = coop.last_sample.as_ref().map(|s| s.presence.zone_id);
-                                ui.label(RichText::new(format!("Party Members ({})", members.len())).size(12.5).strong());
+                                ui.label(RichText::new(format!("Party Members ({}/{})", members.len(), COOP_MAX_PLAYERS)).size(12.5).strong());
+                                // BLUEORB_FOUR_V1: one card per member (up to 8 players): name + state, then the buttons of THAT member,
+                                // wrapped so nothing overflows the window, then the request that concerns him
                                 for m in members {
                                     let is_chef = leader_mac == Some(m.mac);
                                     let is_self = local_mac == m.mac;
-                                    ui.horizontal(|ui| {
-                                        let role = if is_chef { "[Chef] " } else { "" };
-                                        let self_tag = if is_self { " (You)" } else { "" };
-                                        let col = if is_chef {
-                                            Color32::from_rgb(255, 226, 134)
-                                        } else {
-                                            Color32::from_rgb(220, 230, 244)
-                                        };
-                                        ui.label(
-                                            RichText::new(format!("• {role}{}{self_tag}", m.nickname))
-                                                .size(12.0)
-                                                .strong()
-                                                .color(col),
-                                        );
-                                        if !is_self {
-                                            if let Some(remote) = coop.smoothed.get(&m.mac) {
-                                                let z = remote.presence.zone_id;
-                                                let (status_s, status_c) = if z == 0 {
-                                                    ("Title / Syncing".to_owned(), Color32::from_rgb(176, 188, 210))
-                                                } else if local_zone == Some(z) {
-                                                    (format!("Same Zone ({z})"), Color32::from_rgb(122, 238, 174))
+                                    egui::Frame::NONE
+                                        .fill(Color32::from_rgb(28, 40, 58))
+                                        .stroke(Stroke::new(1.0, if is_self { Color32::from_rgb(70, 120, 90) } else { Color32::from_rgb(52, 74, 104) }))
+                                        .corner_radius(CornerRadius::same(6))
+                                        .inner_margin(Margin::symmetric(8, 5))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.horizontal_wrapped(|ui| {
+                                                let role = if is_chef { "[Chef] " } else { "" };
+                                                let self_tag = if is_self { " (You)" } else { "" };
+                                                let col = if is_chef {
+                                                    Color32::from_rgb(255, 226, 134)
                                                 } else {
-                                                    (format!("Zone {z}"), Color32::from_rgb(142, 198, 255))
+                                                    Color32::from_rgb(220, 230, 244)
                                                 };
-                                                ui.label(RichText::new(format!("· {status_s}")).size(11.0).monospace().color(status_c));
-                                            } else {
-                                                ui.label(RichText::new("· Connected").size(11.0).monospace().color(Color32::from_rgb(122, 238, 174)));
-                                            }
-                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                if ui.small_button("TP").clicked() {
-                                                    actions.push(Action::TeleportToPeer(m.mac));
-                                                }
-                                                if i_am_leader && !is_chef {
-                                                    if ui.small_button("Make Chef").clicked() {
-                                                        actions.push(Action::SetCoopLeader(m.mac));
+                                                ui.label(RichText::new(format!("• {role}{}{self_tag}", m.nickname)).size(12.0).strong().color(col));
+                                                if !is_self {
+                                                    if let Some(remote) = coop.smoothed.get(&m.mac) {
+                                                        let z = remote.presence.zone_id;
+                                                        let (status_s, status_c) = if z == 0 {
+                                                            ("Title / Syncing".to_owned(), Color32::from_rgb(176, 188, 210))
+                                                        } else if local_zone == Some(z) {
+                                                            (format!("Same Zone ({z})"), Color32::from_rgb(122, 238, 174))
+                                                        } else {
+                                                            (format!("Zone {z}"), Color32::from_rgb(142, 198, 255))
+                                                        };
+                                                        ui.label(RichText::new(format!("· {status_s}")).size(11.0).monospace().color(status_c));
+                                                    } else {
+                                                        ui.label(RichText::new("· Connected").size(11.0).monospace().color(Color32::from_rgb(122, 238, 174)));
+                                                    }
+                                                    match coop.social.peer_in_coop(&m.mac) {
+                                                        Some(true) => {
+                                                            ui.label(RichText::new("Coop ON").size(10.5).monospace().color(Color32::from_rgb(112, 240, 168)));
+                                                        }
+                                                        Some(false) => {
+                                                            ui.label(RichText::new("Coop OFF").size(10.5).monospace().color(Color32::from_rgb(176, 188, 210)));
+                                                        }
+                                                        None => {}
                                                     }
                                                 }
                                             });
+                                            if !is_self {
+                                                ui.horizontal_wrapped(|ui| {
+                                                    let refusal = coop.warp_refusal(&m.mac);
+                                                    let tp = ui.add_enabled(refusal.is_none(), egui::Button::new("TP").small());
+                                                    let tp = match refusal {
+                                                        Some(r) => tp.on_disabled_hover_text(r.to_string()),
+                                                        None => tp.on_hover_text("Se téléporter auprès de ce joueur"),
+                                                    };
+                                                    if tp.clicked() {
+                                                        actions.push(Action::TeleportToPeer(m.mac));
+                                                    }
+                                                    if ui.small_button("Échange").on_hover_text("Demander un échange à ce joueur").clicked() {
+                                                        actions.push(Action::Coop(CoopAction::SendRequest { to: m.mac, kind: RequestKind::Trade }));
+                                                    }
+                                                    if ui.small_button("Combat").on_hover_text("Demander un combat double à ce joueur").clicked() {
+                                                        actions.push(Action::Coop(CoopAction::SendRequest { to: m.mac, kind: RequestKind::Battle }));
+                                                    }
+                                                    if i_am_leader && !is_chef && ui.small_button("Make Chef").clicked() {
+                                                        actions.push(Action::SetCoopLeader(m.mac));
+                                                    }
+                                                });
+                                                if let Some(out) = coop.social.outgoing.as_ref().filter(|o| o.to == m.mac) {
+                                                    ui.horizontal_wrapped(|ui| {
+                                                        ui.label(RichText::new(format!("Demande de {} envoyée…", out.kind.noun())).size(11.0).color(Color32::from_rgb(252, 206, 108)));
+                                                        if ui.small_button("Annuler").clicked() {
+                                                            actions.push(Action::Coop(CoopAction::CancelRequest));
+                                                        }
+                                                    });
+                                                }
+                                                for req in coop.social.incoming.iter().filter(|r| r.from == m.mac) {
+                                                    ui.horizontal_wrapped(|ui| {
+                                                        ui.label(RichText::new(format!("{} vous propose un {} :", req.nickname, req.kind.noun())).size(11.0).color(Color32::from_rgb(255, 228, 138)));
+                                                        if ui.small_button("Accepter").clicked() {
+                                                            actions.push(Action::Coop(CoopAction::AnswerRequest { id: req.id, from: req.from, accept: true }));
+                                                        }
+                                                        if ui.small_button("Refuser").clicked() {
+                                                            actions.push(Action::Coop(CoopAction::AnswerRequest { id: req.id, from: req.from, accept: false }));
+                                                        }
+                                                    });
+                                                }
+                                            }
+                                        });
+                                    ui.add_space(3.0);
+                                }
+                                if let Some(inj) = &coop.social.injected {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(format!("Allié temporaire : {} ({})", inj.ally.label(), inj.partner_nick))
+                                                .size(11.0)
+                                                .color(Color32::from_rgb(255, 228, 138)),
+                                        );
+                                        if ui.small_button("Retirer l'allié").on_hover_text("Remet immédiatement votre équipe d'origine (hors combat).").clicked() {
+                                            actions.push(Action::Coop(CoopAction::RestoreParty));
                                         }
                                     });
                                 }
@@ -1979,9 +2360,9 @@ pub fn draw_multiplayer_window(
                                 for r in &coop.lan_rooms {
                                     ui.horizontal(|ui| {
                                         ui.label(RichText::new(&r.name).strong());
-                                        ui.label(RichText::new(format!("({})  ·  {} players", r.address, r.members)).size(11.5).weak());
+                                        ui.label(RichText::new(format!("({})  ·  {}/{} players", r.address, r.members, COOP_MAX_PLAYERS)).size(11.5).weak());
                                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            if ui.button("Join").clicked() {
+                                            if ui.add_enabled(r.members < COOP_MAX_PLAYERS, egui::Button::new("Join")).on_disabled_hover_text("Room full (8 players)").clicked() {
                                                 actions.push(Action::JoinLanRoom(r.address.clone()));
                                             }
                                         });
@@ -2039,11 +2420,34 @@ pub fn draw_multiplayer_window(
                     ui.label(RichText::new("Co-op Campaign Settings").size(13.0).strong());
                     ui.add_space(4.0);
                     ui.checkbox(&mut settings.coop_mode, "Mode Coop (combats doubles à deux : votre Pokémon + celui du partenaire)");
-                    ui.checkbox(&mut settings.coop_social_panel, "Afficher le panneau Multijoueur à côté du jeu (combats, échanges, mode Coop)");
+                    // BLUEORB_SKIN_V1
+                    skins::MENU_OPEN.store(true, std::sync::atomic::Ordering::Relaxed);
+                    ui.horizontal(|ui| {
+                        ui.label("Skin");
+                        let shown = if settings.skin.is_empty() { "Normal".to_owned() } else { settings.skin.clone() };
+                        egui::ComboBox::from_id_salt("blueorb_skin").selected_text(shown).show_ui(ui, |ui| {
+                            ui.selectable_value(&mut settings.skin, String::new(), "Normal");
+                            for name in coop.skins.names() {
+                                ui.selectable_value(&mut settings.skin, name.clone(), name);
+                            }
+                        });
+                        match coop.skins.problem(&settings.skin) {
+                            Some(why) => ui.label(RichText::new(why).size(11.0).color(Color32::from_rgb(240, 140, 90))),
+                            None => ui.label(RichText::new("vos fichiers .glb, dossier « skins »").size(11.0).weak()),
+                        };
+                    });
+                    ui.checkbox(&mut settings.skin_share, "Partager et recevoir les skins"); // BLUEORB_SKIN_SHARE_V1
+                    if let Some((done, all)) = coop.skins.progress() {
+                        ui.label(RichText::new(format!("réception de skins : {done} sur {all}")).size(11.0).weak());
+                    }
                     ui.checkbox(&mut settings.coop_enabled, "Show other players live in the 3D overworld");
-                    ui.checkbox(&mut settings.coop_follow_leader, "Auto-TP guests when the Chef changes zone");
+                    ui.checkbox(&mut settings.coop_auto_follow, "Suivre automatiquement le Chef quand il change de zone (désactivé = liberté totale de mouvement)");
                     ui.checkbox(&mut settings.coop_sync_cutscenes, "Sync cutscenes (wait for all players with a notice before warping)");
-                    ui.checkbox(&mut settings.coop_double_battle, "Co-op Double Battles (2v2) on standard battles (keeps solo/story fights intact)");
+                    if spectate::SPECTATE_ENABLED {
+                        ui.checkbox(&mut settings.coop_spectate_popup, "Pop-up « Regarder » quand un partenaire entre en combat (visionnage en direct)");
+                    }
+                    ui.checkbox(&mut settings.coop_double_battle, "Combats partagés (2v2) : un partenaire rejoint vos combats sauvages et de dresseurs")
+                        .on_hover_text("Vous jouez le même combat à deux : mêmes tours, mêmes PV, chacun commande son Pokémon. Une victoire ne compte que pour ceux qui ont combattu. Pour un Pokémon légendaire, il faut être dans la même zone.");
                     ui.checkbox(&mut settings.coop_show_names, "Show trainer nameplates, [Chef] badge & arrows");
                     ui.checkbox(&mut settings.coop_show_hud, "Show Co-op HUD & live partner Pokémon squad");
                     ui.checkbox(&mut settings.coop_force_unlock, "Override tutorial lock (allow Co-op before first Pokémon)");
@@ -2122,18 +2526,72 @@ fn is_heap_ptr(addr: u32) -> bool {
             || (0x3000_0000..0x4000_0000).contains(&addr))
 }
 
-fn is_battle_active(mem: &mut Memory, team_ptr: Option<u32>) -> bool {
-    let Some(tp) = team_ptr else {
+/// Finds the running `field::EventBattleCall` by walking the EventManager (GM+0x18) a few pointers
+/// deep: the event is referenced by a node whose address is reachable from EventManager+0.
+fn find_battle_call(mem: &mut Memory, gm: u32) -> Option<u32> {
+    let em = read_u32(mem, gm.wrapping_add(0x18)).filter(|&p| is_heap_ptr(p))?;
+    let head = read_u32(mem, em).filter(|&p| is_heap_ptr(p))?;
+    let mut seen: Vec<u32> = vec![gm, em, head];
+    let mut frontier = vec![head];
+    for _ in 0..4 {
+        let mut next = Vec::new();
+        for node in frontier {
+            if !mem.is_readable(node, 0x40) {
+                continue;
+            }
+            let mut words = [0u32; 16];
+            for (i, w) in words.iter_mut().enumerate() {
+                *w = read_u32(mem, node.wrapping_add(i as u32 * 4)).unwrap_or(0);
+            }
+            if words[0] == ORAS_EVENT_BATTLE_CALL_VTABLE {
+                return Some(node);
+            }
+            for &w in &words {
+                if is_heap_ptr(w) && !seen.contains(&w) && next.len() < 48 {
+                    seen.push(w);
+                    next.push(w);
+                }
+            }
+        }
+        frontier = next;
+        if frontier.is_empty() {
+            break;
+        }
+    }
+    None
+}
+
+/// In a battle the MapManager (GM+0x48) is torn down so the normal GameManager validation fails;
+/// accept the GameManager when a battle event is running and the DataManager still holds the party.
+fn battle_gm_fallback(mem: &mut Memory, slot_addr: u32) -> Option<(u32, u32, u32, u16)> {
+    let gm = read_u32(mem, slot_addr).filter(|&p| is_heap_ptr(p))?;
+    let data_mgr = read_u32(mem, gm.wrapping_add(0x1C)).filter(|&p| is_heap_ptr(p))?;
+    find_battle_call(mem, gm)?;
+    let team = read_u32(mem, data_mgr.wrapping_add(0x14)).filter(|&p| is_heap_ptr(p))?;
+    let count = read_u8(mem, team.wrapping_add(0x18))?;
+    if count > 6 {
+        return None;
+    }
+    let zone = read_u16(mem, data_mgr.wrapping_add(0x124))?;
+    (1..2048).contains(&zone).then_some((gm, data_mgr, 0, zone))
+}
+
+/// Address where the title's overlay modules (DllField, DllBattle, DllPokeList ...) are loaded.
+const ORAS_OVERLAY_BASE: u32 = 0x006F_3000;
+
+/// True while the battle module (`DllBattle`) is the one loaded in the overlay slot. VERIFIED live:
+/// `*(0x006F3084)` is the CRO name pointer and reads "DllBattle" during a wild battle (the field
+/// module `DllField` is unloaded then, which is also why the GameManager slot reads invalid).
+fn battle_module_active(mem: &mut Memory) -> bool {
+    let Some(name) = read_u32(mem, ORAS_OVERLAY_BASE + 0x84).filter(|&p| (0x0070_0000..0x0100_0000).contains(&p)) else {
         return false;
     };
-    let Some(cfg) = read_u32(mem, ORAS_BATTLE_MAIN_PROCESS.wrapping_add(0x38)).filter(|&p| is_heap_ptr(p)) else {
+    if !mem.is_readable(name, 9) {
         return false;
-    };
-    let Some(mgr) = read_u32(mem, ORAS_BATTLE_MAIN_PROCESS.wrapping_add(0x3C)).filter(|&p| is_heap_ptr(p)) else {
-        return false;
-    };
-    let _ = mgr;
-    read_u32(mem, cfg.wrapping_add(0x4C)) == Some(tp)
+    }
+    let mut buf = [0u8; 9];
+    mem.read_bytes(name, &mut buf);
+    &buf == b"DllBattle"
 }
 
 fn check_candidate_player_model(mem: &mut Memory, m: u32) -> Option<u32> {
@@ -2374,26 +2832,7 @@ fn read_party_summary(mem: &mut Memory, data_mgr: u32) -> (Option<u32>, u8, Vec<
     (Some(team_ptr), effective_count, mons)
 }
 
-fn is_next_map_idle(mem: &mut Memory, map_mgr: u32) -> bool {
-    is_heap_ptr(map_mgr) && read_u32(mem, map_mgr.wrapping_add(0xF8)) == Some(0xFFFF)
-}
-
-fn trigger_map_warp(mem: &mut Memory, map_mgr: u32, target_zone: u16) -> bool {
-    if !is_heap_ptr(map_mgr) || !(1..536).contains(&target_zone) {
-        return false;
-    }
-    if read_u32(mem, map_mgr.wrapping_add(0xF8)) != Some(0xFFFF) {
-        return false;
-    }
-    let next_id_addr = map_mgr.wrapping_add(0xF8);
-    if !mem.is_writable(next_id_addr, 8) {
-        return false;
-    }
-    mem.write_bytes(next_id_addr, &(target_zone as u32).to_le_bytes());
-    mem.write_bytes(map_mgr.wrapping_add(0xFC), &0u32.to_le_bytes());
-    true
-}
-
+#[allow(dead_code)]
 fn teleport_player_coords(mem: &mut Memory, player_slot: u32, pos: [f32; 3]) -> bool {
     if !is_heap_ptr(player_slot) {
         return false;
@@ -2482,65 +2921,43 @@ fn restore_hijacked_npc(mem: &mut Memory, hijacked: &mut Option<HijackedNpc>) {
     write_vec3_if_writable(mem, saved.addr.wrapping_add(0x114), saved.orig_draw);
 }
 
-/// Safely upgrades eligible standard battles (`Format::kSingle`) to `Format::kDouble` (2v2)
-/// via `battle::Process` (`0x08C69214`). Strictly preserves solo, scripted, 1-mon trainer,
-/// Sky, Multi, and forced-capture battles as well as player's `SaveData`.
-fn try_upgrade_battle_to_double(
-    mem: &mut Memory,
-    local_team_ptr: u32,
-    healthy_party_count: u8,
-    recent_scripted_event: bool,
-) -> bool {
-    match social::eligible_battle_cfg(mem, local_team_ptr, healthy_party_count, recent_scripted_event) {
-        Some(cfg) => {
-            apply_double_battle_format(mem, cfg);
-            true
-        }
-        None => false,
-    }
-}
-
-/// Switches an eligible battle setup to `Format::kDouble`, duplicating the lone wild foe so a
+/// Switches an eligible battle setup to a double battle, duplicating the lone wild foe so a
 /// standard wild encounter becomes a 2v2.
-fn apply_double_battle_format(mem: &mut Memory, cfg: u32) {
-    let is_against_trainer = read_u8(mem, cfg).unwrap_or(0) != 0;
-    let Some(opp_team) = read_u32(mem, cfg.wrapping_add(0x50)).filter(|&p| is_heap_ptr(p)) else {
-        return;
-    };
-    let opp_count = read_u8(mem, opp_team.wrapping_add(0x18)).unwrap_or(0);
-    // Duplicate wild encounter foe slot 0 -> slot 1 only for standard non-scripted wild battles
-    {
+fn apply_double_battle_format(mem: &mut Memory, ev: u32) {
+    let is_against_trainer = social::event_is_trainer(mem, ev);
+    if let Some(opp_team) = read_u32(mem, ev.wrapping_add(EV_PARTY_ENEMY)).filter(|&p| is_heap_ptr(p)) {
+        let opp_count = read_u8(mem, opp_team.wrapping_add(0x18)).unwrap_or(0);
         if !is_against_trainer && opp_count == 1 {
-            if let (Some(mon0), Some(mon1)) = (
-                read_u32(mem, opp_team).filter(|&p| is_heap_ptr(p)),
-                read_u32(mem, opp_team.wrapping_add(4)).filter(|&p| is_heap_ptr(p)),
-            ) {
-                if let (Some(core0), Some(rt0), Some(core1), Some(rt1)) = (
-                    read_u32(mem, mon0.wrapping_add(4)).filter(|&p| is_heap_ptr(p)),
-                    read_u32(mem, mon0.wrapping_add(8)).filter(|&p| is_heap_ptr(p)),
-                    read_u32(mem, mon1.wrapping_add(4)).filter(|&p| is_heap_ptr(p)),
-                    read_u32(mem, mon1.wrapping_add(8)).filter(|&p| is_heap_ptr(p)),
-                ) {
-                    if mem.is_readable(core0, 232)
-                        && mem.is_writable(core1, 232)
-                        && mem.is_readable(rt0, 28)
-                        && mem.is_writable(rt1, 28)
-                        && mem.is_writable(opp_team.wrapping_add(0x18), 1)
-                    {
-                        let mut core_buf = [0u8; 232];
-                        let mut rt_buf = [0u8; 28];
-                        mem.read_bytes(core0, &mut core_buf);
-                        mem.read_bytes(rt0, &mut rt_buf);
-                        mem.write_bytes(core1, &core_buf);
-                        mem.write_bytes(rt1, &rt_buf);
-                        mem.write_bytes(opp_team.wrapping_add(0x18), &[2u8]);
-                    }
+            if let (Some((core0, rt0)), Some((core1, rt1))) =
+                (social::slot_ptrs_pub(mem, opp_team, 0), social::slot_ptrs_pub(mem, opp_team, 1))
+            {
+                if mem.is_writable(core1, 232) && mem.is_writable(rt1, 28) && mem.is_writable(opp_team.wrapping_add(0x18), 1) {
+                    let mut core_buf = [0u8; 232];
+                    let mut rt_buf = [0u8; 28];
+                    mem.read_bytes(core0, &mut core_buf);
+                    mem.read_bytes(rt0, &mut rt_buf);
+                    mem.write_bytes(core1, &core_buf);
+                    mem.write_bytes(rt1, &rt_buf);
+                    mem.write_bytes(opp_team.wrapping_add(0x18), &[2u8]);
                 }
             }
         }
-
-        if mem.is_writable(cfg.wrapping_add(0x01), 1) {
-            mem.write_bytes(cfg.wrapping_add(0x01), &[1u8]);
+    }
+    if is_against_trainer {
+        // trainer double: the lone trainer must occupy BOTH enemy trainer slots (VERIFIED LIVE on Calvin)
+        let t = read_u32(mem, ev.wrapping_add(EV_TRAINER_ENEMY)).filter(|&p| is_heap_ptr(p));
+        let free = read_u32(mem, ev.wrapping_add(EV_TRAINER_ENEMY2)) == Some(0);
+        match t {
+            Some(t) if free && mem.is_writable(ev.wrapping_add(EV_TRAINER_ENEMY2), 4) => {
+                mem.write_bytes(ev.wrapping_add(EV_TRAINER_ENEMY2), &t.to_le_bytes());
+            }
+            _ => return, // never switch a trainer battle to double format without the second slot
+        }
+    }
+    if let Some(fmt) = read_u32(mem, ev.wrapping_add(EV_FORMAT)) {
+        if fmt & 0x500 == 0 && mem.is_writable(ev.wrapping_add(EV_FORMAT), 4) {
+            // keeps the trainer bit (1): trainer double = 0x101 (VERIFIED LIVE)
+            mem.write_bytes(ev.wrapping_add(EV_FORMAT), &(fmt | EV_FORMAT_DOUBLE).to_le_bytes());
         }
     }
 }
@@ -2724,6 +3141,7 @@ fn sample_oras_world(
 ) -> Option<SampledWorld> {
     let gm_info = match validate_gm_slot_mode(mem, *gm_slot_hint, false) {
         Some(v) => Some(v),
+        None if battle_gm_fallback(mem, *gm_slot_hint).is_some() => battle_gm_fallback(mem, *gm_slot_hint),
         None => {
             if last_gm_scan.elapsed() >= Duration::from_secs(1) {
                 *last_gm_scan = Instant::now();
@@ -2747,12 +3165,14 @@ fn sample_oras_world(
         }
     };
 
+    let battle_event = gm_info.and_then(|(gm, ..)| find_battle_call(mem, gm));
     let (has_gm, in_cutscene, team_ptr, party_count, party_mons, map_mgr, gm_zone, model_mgr) =
         match gm_info {
             Some((gm, data_mgr, map_mgr, zone)) => {
                 let (tp, pc, pm) = read_party_summary(mem, data_mgr);
                 let mm = read_u32(mem, data_mgr.wrapping_add(0x20)).filter(|&p| is_heap_ptr(p));
-                (true, is_event_or_cutscene_active(mem, gm), tp, pc, pm, map_mgr, zone, mm)
+                // the battle itself is an event on the stack: that is not a cutscene
+                (true, is_event_or_cutscene_active(mem, gm) && battle_event.is_none(), tp, pc, pm, map_mgr, zone, mm)
             }
             None => (false, false, None, 0, Vec::new(), 0, 0, None),
         };
@@ -2775,7 +3195,7 @@ fn sample_oras_world(
             *diag = "GM:none VM:none".to_owned();
             return None;
         }
-        let in_battle = is_battle_active(mem, team_ptr);
+        let in_battle = battle_event.is_some();
         *diag = format!(
             "GM:ok Z:{gm_zone} MM:{} VM:{} P:none Cam:none",
             if model_mgr.is_some() { "yes" } else { "no" },
@@ -2801,6 +3221,7 @@ fn sample_oras_world(
             team_ptr,
             camera: None,
             active_npcs,
+            battle_event,
         });
     };
 
@@ -2883,7 +3304,7 @@ fn sample_oras_world(
     let used_real_cam = real_cam.is_some();
     let camera = real_cam.or_else(|| Some(fallback_overworld_camera([px, py, pz])));
 
-    let in_battle = is_battle_active(mem, team_ptr);
+    let in_battle = battle_event.is_some();
     *diag = format!(
         "GM:{} VM:{}({}) Z:{} P:({:.0},{:.0},{:.0}) Cam:{}",
         if has_gm { "ok" } else { "no" },
@@ -2915,12 +3336,25 @@ fn sample_oras_world(
         team_ptr,
         camera,
         active_npcs,
+        battle_event,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extrapolation_is_clamped_and_velocity_needs_speed() {
+        // never extrapolate further than EXTRAPOLATION_MAX seconds
+        let t = extrapolate_target([0.0, 0.0, 0.0], [100.0, 0.0, -50.0], 5.0);
+        assert!((t[0] - 100.0 * EXTRAPOLATION_MAX).abs() < 1e-4 && (t[2] + 50.0 * EXTRAPOLATION_MAX).abs() < 1e-4);
+        assert_eq!(extrapolate_target([1.0, 2.0, 3.0], [9.0, 9.0, 9.0], 0.0), [1.0, 2.0, 3.0]);
+        // a standing partner has no velocity, a walking one is measured from two packets 50 ms apart
+        assert_eq!(measure_velocity([5.0; 3], [0.0; 3], [1.0, 0.0, 0.0], 0.05, 0.0), [0.0; 3]);
+        let v = measure_velocity([0.0; 3], [0.0; 3], [1.0, 0.0, 0.0], 0.05, 1.0);
+        assert!(v[0] > 10.0 && v[1] == 0.0 && v[2] == 0.0);
+    }
 
     #[test]
     fn lan_beacon_roundtrip() {

@@ -70,6 +70,10 @@ pub struct UpdaterRuntime {
     busy: Arc<AtomicBool>,
 }
 
+/// This is the co-op build: the official releases do not have the co-op, installing one would remove it. It never asks
+/// GitHub for a new version and never replaces itself, whatever `auto_update` says in an older settings.toml.
+pub const COOP_BUILD: bool = true;
+
 impl UpdaterRuntime {
     pub fn new() -> Self {
         Self {
@@ -102,7 +106,7 @@ impl UpdaterRuntime {
 
     /// Starts a background check against GitHub Releases `update-manifest.json`.
     pub fn start_check(&mut self, manual: bool) {
-        if managed_by_launcher() {
+        if COOP_BUILD || managed_by_launcher() {
             return;
         }
         if self.busy.swap(true, Ordering::SeqCst) {
@@ -156,7 +160,7 @@ impl UpdaterRuntime {
 
     /// Downloads, SHA-256 verifies, stages, and schedules an in-place launcher swap + restart.
     pub fn start_install(&mut self, auto_triggered: bool) {
-        if managed_by_launcher() {
+        if COOP_BUILD || managed_by_launcher() {
             return;
         }
         let (file, expected_sha) = match self.status() {
@@ -650,7 +654,7 @@ fn install_and_spawn_relauncher(_work_dir: &Path, _archive_path: &Path) -> Resul
 
 /// Compact pill for the Launcher top header showing live update state + quick click action.
 pub fn draw_launcher_update_bar(ui: &mut egui::Ui, status: &UpdateStatus) -> Option<Action> {
-    if managed_by_launcher() {
+    if COOP_BUILD || managed_by_launcher() {
         return None;
     }
     match status {
@@ -719,6 +723,10 @@ pub fn draw_pause_update_section(
         });
     });
     ui.add_space(6.0);
+    if COOP_BUILD {
+        ui.label(RichText::new("Version co-op : pas de mise à jour automatique (l'officielle n'a pas le co-op).").size(12.0).color(crate::controller_ui::TEXT_SECONDARY));
+        return actions;
+    }
     if managed_by_launcher() {
         ui.label(RichText::new("RecompLauncher keeps BlueOrb up to date.").size(12.0).color(crate::controller_ui::TEXT_SECONDARY));
         return actions;
@@ -780,6 +788,18 @@ pub fn draw_pause_update_section(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_coop_build_never_looks_for_nor_installs_an_official_release() {
+        let mut updater = UpdaterRuntime::new();
+        updater.start_check(true);
+        assert_eq!(updater.status(), UpdateStatus::Idle);
+        let found = UpdateStatus::Available { tag: "v9".into(), commit: "abc".into(), file: "x.zip".into(), sha256: "00".into() };
+        *updater.state.lock().unwrap() = found.clone();
+        updater.start_install(true);
+        assert_eq!(updater.status(), found);
+        assert!(!updater.should_exit_for_restart());
+    }
 
     #[test]
     fn manifest_parser_extracts_commit_and_platform_assets() {

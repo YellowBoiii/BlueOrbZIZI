@@ -12,8 +12,23 @@ const LAUNCHER_BG_JPG: &[u8] = include_bytes!("launcher_bg.jpg");
 const ZAKURO_COOP_RS: &str = include_str!("zakuro_coop.rs");
 const ZAKURO_COOP_PK6_RS: &str = include_str!("zakuro_coop_pk6.rs");
 const ZAKURO_COOP_SOCIAL_RS: &str = include_str!("zakuro_coop_social.rs");
+const ZAKURO_COOP_SPECTATE_RS: &str = include_str!("zakuro_coop_spectate.rs");
+const ZAKURO_COOP_GHOST_RS: &str = include_str!("zakuro_coop_ghost.rs");
+const ZAKURO_GHOST_GPU_RS: &str = include_str!("zakuro_ghost.rs");
+const ZAKURO_GHOST_MESH_RS: &str = include_str!("zakuro_ghost_mesh.rs");
+const ZAKURO_SKIN_GPU_RS: &str = include_str!("zakuro_skin.rs");
+const ZAKURO_COOP_SKIN_RS: &str = include_str!("zakuro_coop_skin.rs");
+const ZAKURO_GHOST_HOOK: &str = include_str!("zakuro_ghost_hook.rs.txt");
+const ZAKURO_COOP_WARP_RS: &str = include_str!("zakuro_coop_warp.rs");
+const ZAKURO_COOP_ACCESS_RS: &str = include_str!("zakuro_coop_access.rs");
+const ZAKURO_COOP_WILD2_RS: &str = include_str!("zakuro_coop_wild2.rs");
+const ZAKURO_COOP_BATTLE_RS: &str = include_str!("zakuro_coop_battle.rs");
+const ZAKURO_COOP_PVP_RS: &str = include_str!("zakuro_coop_pvp.rs");
+const ZAKURO_COOP_TRADE_RS: &str = include_str!("zakuro_coop_trade.rs");
+const ZAKURO_STARTER4_RS: &str = include_str!("zakuro_starter4.rs");
 const ZAKURO_UPDATER_RS: &str = include_str!("zakuro_updater.rs");
 const ZAKURO_PREPARE_RS: &str = include_str!("zakuro_prepare.rs");
+const ZAKURO_NAT_RS: &str = include_str!("zakuro_nat.rs");
 const ZAKURO_DISCORD_RS: &str = include_str!("zakuro_discord.rs");
 const ZAKURO_STEAM_CONTROLLER_RS: &str = include_str!("zakuro_steam_controller.rs");
 const ZAKURO_MACOS_GC_RS: &str = include_str!("zakuro_macos_gc.rs");
@@ -36,7 +51,7 @@ fn read_lf(path: &Path) -> Result<String, String> {
 
 /// Version des patchs BlueOrb. Incrémenter cette valeur force le re-clonage
 /// du SDK lors de la prochaine reconstruction (utile après un correctif de patch).
-pub const BLUEORB_PATCH_VERSION: u32 = 26;
+pub const BLUEORB_PATCH_VERSION: u32 = 46;
 
 pub fn apply_sdk_enhancements(recomp_repo: &Path, zakuro_repo: &Path) -> Result<(), String> {
     patch_recomp_incremental(recomp_repo)?;
@@ -44,9 +59,105 @@ pub fn apply_sdk_enhancements(recomp_repo: &Path, zakuro_repo: &Path) -> Result<
     patch_zakuro_oras_enhancements(zakuro_repo)?;
     patch_zakuro_core_ultrawide_culling(zakuro_repo)?;
     patch_zakuro_core_coop_room(zakuro_repo)?;
+    patch_audit(zakuro_repo)?;
     patch_zakuro_gpu_ultrawide_upscaler_antiflicker_and_dual_vulkan(zakuro_repo)?;
     patch_zakuro_frontend_onboarding_console_ui_and_dual_window(zakuro_repo)?;
+    patch_ghost3d(zakuro_repo)?;
     patch_recomplauncher_support(recomp_repo, zakuro_repo)?;
+    patch_spectate(zakuro_repo)?;
+    patch_warp(zakuro_repo)?;
+    patch_battle2(zakuro_repo)?;
+    patch_pvp(zakuro_repo)?;
+    patch_trade(zakuro_repo)?;
+    patch_discord(zakuro_repo)?;
+    patch_four(zakuro_repo)?;
+    patch_starter4(zakuro_repo)?;
+    patch_skin(zakuro_repo)?;
+    Ok(())
+}
+
+/// Co-op spectating (« Combat complet [Regarder] »): new `CoopEvent`s in the room, relayed only to the player they are for,
+/// the `coop_spectate_popup` setting, the capture and input hooks in `lib.rs` and the `coop_spectate.rs` module. Kept in one function, all edits idempotent.
+fn patch_spectate(zakuro_repo: &Path) -> Result<(), String> {
+    let src_dir = zakuro_repo.join("crates").join("zakuro").join("src");
+    if !src_dir.is_dir() {
+        return Ok(());
+    }
+    fs::write(src_dir.join("coop_spectate.rs"), ZAKURO_COOP_SPECTATE_RS).map_err(|e| e.to_string())?;
+
+    // room.rs: three new events, protocol version bumped (older builds cannot parse them)
+    let room_rs = zakuro_repo.join("crates").join("zakuro-core").join("src").join("room.rs");
+    if room_rs.exists() {
+        let mut src = read_lf(&room_rs)?;
+        if !src.contains("BLUEORB_COOP_ROOM_SPECTATE_V1") {
+            // the events go at the END of CoopEvent, whatever the other patches added
+            let start = src
+                .find("pub enum CoopEvent {")
+                .ok_or("patch BLUEORB_COOP_ROOM_SPECTATE_V1 : `enum CoopEvent` introuvable dans room.rs")?;
+            let close = src[start..]
+                .find("\n}")
+                .ok_or("patch BLUEORB_COOP_ROOM_SPECTATE_V1 : fin de `enum CoopEvent` introuvable")?
+                + start;
+            src.insert_str(
+                close + 1,
+                "    BattleInfo { active: bool, kind: u8 },\n    SpectateRequest { to: Mac, start: bool, ack: u32 },\n    SpectateFrame { to: Mac, seq: u32, screen: u8, w: u16, h: u16, t: u32, jpeg: Vec<u8> },\n",
+            );
+            // (the pictures go only to the player who watches: `coop_target`, patch_four)
+            src = set_room_version(&src);
+            src = src.replace("// BLUEORB_COOP_ROOM_V4", "// BLUEORB_COOP_ROOM_V4\n// BLUEORB_COOP_ROOM_SPECTATE_V1");
+            if !src.contains("BLUEORB_COOP_ROOM_SPECTATE_V1") {
+                src.push_str("\n// BLUEORB_COOP_ROOM_SPECTATE_V1\n");
+            }
+            fs::write(&room_rs, src).map_err(|e| e.to_string())?;
+        }
+    }
+
+    // settings.rs: `coop_spectate_popup` (default on)
+    let settings_rs = src_dir.join("settings.rs");
+    if settings_rs.exists() {
+        let mut src = read_lf(&settings_rs)?;
+        if !src.contains("coop_spectate_popup") {
+            let (a, b) = ("    pub coop_social_panel: bool,\n", "            coop_social_panel: true,\n");
+            if src.matches(a).count() != 1 || src.matches(b).count() != 1 {
+                return Err("patch spectate : ancre introuvable dans settings.rs".to_owned());
+            }
+            src = src.replace(a, &format!("{a}    #[serde(default = \"blueorb_true\")]\n    pub coop_spectate_popup: bool,\n"));
+            src = src.replace(b, &format!("{b}            coop_spectate_popup: true,\n"));
+            fs::write(&settings_rs, src).map_err(|e| e.to_string())?;
+        }
+    }
+
+    // lib.rs: after each emulated frame, send a picture to the viewers (no-op when nobody watches)
+    let lib_rs = src_dir.join("lib.rs");
+    let mut src = read_lf(&lib_rs)?;
+    if !src.contains("BLUEORB_SPECTATE_V1") {
+        let anchor = "        self.coop.sample_game(&mut game.system.memory, self.room.as_ref(), &self.settings);\n";
+        if src.matches(anchor).count() != 1 {
+            return Err("patch BLUEORB_SPECTATE_V1 : ancre introuvable dans lib.rs".to_owned());
+        }
+        src = src.replace(
+            anchor,
+            &format!(
+                "{anchor}        self.coop.spectate_capture(self.room.as_ref(), &mut |s, sharp| {{ // BLUEORB_SPECTATE_V1\n            let screen = if s == 0 {{ zakuro_common::Screen::Top }} else {{ zakuro_common::Screen::Bottom }};\n            sharp.then(|| game.system.upright_screen(screen, false)).flatten().unwrap_or_else(|| (std::sync::Arc::new(game.system.read_screen(screen)), screen.width(), screen.height()))\n        }});\n"
+            ),
+        );
+        // while a battle is watched nothing pressed reaches the game or the emulator: Escape (or B) leaves the view
+        for (needle, with) in [
+            ("        game.system.set_input(input);\n", "        let input = self.coop.spectate_input(input, self.room.as_ref());\n        game.system.set_input(input);\n"),
+            (
+                "        let PhysicalKey::Code(code) = event.physical_key else { return };\n",
+                "        let PhysicalKey::Code(code) = event.physical_key else { return };\n        if self.coop.watching() && self.game.is_some() && !self.menus.over_game() && code != self.settings.hotkeys.fullscreen {\n            if pressed && !event.repeat && code == KeyCode::Escape {\n                self.coop.handle_action(coop::CoopAction::Spectate(coop::SpectateAction::Stop), self.room.as_ref());\n            }\n            // the buttons are followed for B, and so that none stays held\n            self.keyboard.key(event.physical_key, pressed);\n            return;\n        }\n",
+            ),
+            ("            } else if button == gilrs::Button::Mode && self.game.is_some() {\n", "            } else if button == gilrs::Button::Mode && self.game.is_some() && !self.coop.watching() {\n"),
+            ("        let fast = playing && (", "        let fast = playing && !self.coop.watching() && ("),
+        ] {
+            if src.matches(needle).count() != 1 {
+                return Err(format!("patch BLUEORB_SPECTATE_V1 : ancre introuvable (ou multiple) dans lib.rs :\n{needle}"));
+            }
+            src = src.replacen(needle, with, 1);
+        }
+        fs::write(&lib_rs, src).map_err(|e| e.to_string())?;
+    }
     Ok(())
 }
 
@@ -165,7 +276,7 @@ fn patch_recomplauncher_support(recomp_repo: &Path, zakuro_repo: &Path) -> Resul
             ("mod updater;\n", "mod updater;\nmod prepare;\nmod storage;\n"),
             (
                 "    let mut settings = Settings::load();\n",
-                "    let storage_state = storage::init(options.data.as_deref().map(Path::new));\n    let data_dir = Some(storage_state.root_dir.clone());\n    if options.prepare {\n        std::process::exit(prepare::run(&options, data_dir.as_deref()));\n    }\n    let mut settings = Settings::load();\n    // the launcher names the update on every start, none when the player has none\n    if options.update.is_some() || (options.game.is_some() && prepare::launcher_data_dir().is_some()) {\n        settings.blueorb_update = options.update.clone().map(PathBuf::from);\n    }\n",
+                "    let storage_state = storage::init(options.data.as_deref().map(Path::new));\n    let data_dir = Some(storage_state.root_dir.clone());\n    if options.prepare {\n        std::process::exit(prepare::run(&options, data_dir.as_deref()));\n    }\n    if options.headless.is_none() && !storage::claim_or_explain(&storage_state.root_dir) {\n        std::process::exit(0);\n    }\n    let mut settings = Settings::load();\n    // the launcher names the update on every start, none when the player has none\n    if options.update.is_some() || (options.game.is_some() && prepare::launcher_data_dir().is_some()) {\n        settings.blueorb_update = options.update.clone().map(PathBuf::from);\n    }\n",
             ),
             (
                 "    let data_dir = options.data.clone().map(PathBuf::from).or_else(default_data_dir);\n    if let Some(dir) = &data_dir {\n        report::to_file(dir);\n        bring_saves(dir);\n    }\n",
@@ -403,6 +514,96 @@ fn patch_zakuro_core_coop_room(zakuro_repo: &Path) -> Result<(), String> {
     }
 
     fs::write(&room_rs, src).map_err(|e| e.to_string())
+}
+
+/// Wire format of the room: GhostPose/GhostMesh* (ghost3d), BattleInfo/Spectate* (spectate), Pvp, LinkTrade (trade) and
+/// Battle2 (shared battles) were added on top of version 2. Older builds are refused with the clear "update both players"
+/// message. Order-independent and idempotent.
+const ROOM_PROTOCOL_VERSION: u32 = 11;
+
+fn set_room_version(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    for (i, line) in src.split('\n').enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        if line.trim_start().starts_with("const VERSION: u32 = ") && line.trim_end().ends_with(';') {
+            let indent = &line[..line.len() - line.trim_start().len()];
+            out.push_str(&format!("{indent}const VERSION: u32 = {ROOM_PROTOCOL_VERSION};"));
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+/// BLUEORB_GHOST3D : le partenaire de co-op dessiné avec le vrai modèle 3D du protagoniste.
+/// 1. `zakuro-gpu/src/ghost.rs` (capture de la pose du joueur local, banque d'uniforms du fantôme) + hook dans `Gpu::draw`
+/// 2. `CoopEvent::GhostPose` dans `room.rs` (ajouté en FIN d'enum, insensible à l'ordre des autres patchs) + VERSION
+/// 3. `coop_ghost.rs` (côté runtime : envoi/réception de la pose, genre) ; les hooks de `coop.rs` viennent de `zakuro_coop.rs`
+/// Idempotent : chaque étape teste son propre marqueur.
+fn patch_ghost3d(zakuro_repo: &Path) -> Result<(), String> {
+    let crates = zakuro_repo.join("crates");
+    // 1. GPU
+    let gpu_src = crates.join("zakuro-gpu").join("src");
+    fs::write(gpu_src.join("ghost.rs"), ZAKURO_GHOST_GPU_RS).map_err(|e| e.to_string())?;
+    let gpu_lib = gpu_src.join("lib.rs");
+    let mut src = read_lf(&gpu_lib)?;
+    if !src.contains("pub mod ghost;") {
+        if src.matches("pub mod backend;").count() != 1 {
+            return Err("patch BLUEORB_GHOST3D : ancre `pub mod backend;` introuvable dans zakuro-gpu/src/lib.rs".to_owned());
+        }
+        src = src.replacen("pub mod backend;", "pub mod ghost;\npub mod backend;", 1);
+    }
+    if !src.contains("BLUEORB_GHOST3D") {
+        let anchor = "        self.resources.set_pass(raster::Pass::Real);\n        self.vertices_drawn += vertices as u64;";
+        if src.matches(anchor).count() != 1 {
+            return Err("patch BLUEORB_GHOST3D : ancre de Gpu::draw introuvable dans zakuro-gpu/src/lib.rs".to_owned());
+        }
+        let hook = ZAKURO_GHOST_HOOK;
+        src = src.replacen(anchor, &format!("{hook}{anchor}"), 1);
+    }
+    fs::write(&gpu_lib, src).map_err(|e| e.to_string())?;
+    // the mesh transfer lives inside `raster` (it uses its private helpers)
+    let raster_rs = gpu_src.join("raster.rs");
+    let mut raster = read_lf(&raster_rs)?;
+    if !raster.contains("BLUEORB_GHOST3D_MESH") {
+        raster.push('\n');
+        raster.push_str(&ZAKURO_GHOST_MESH_RS.replace("\r\n", "\n"));
+        fs::write(&raster_rs, raster).map_err(|e| e.to_string())?;
+    } else {
+        // an SDK patched by an older build: its module is replaced by ours
+        let at = raster.find("// BLUEORB_GHOST3D_MESH").unwrap_or(0);
+        if let Some(end) = raster[at..].find("\n}\n") {
+            let module = ZAKURO_GHOST_MESH_RS.replace("\r\n", "\n");
+            raster.replace_range(at..at + end + 3, &format!("{}\n", module.trim_end()));
+            fs::write(&raster_rs, raster).map_err(|e| e.to_string())?;
+        }
+    }
+
+    // 2. room.rs : the event goes at the END of CoopEvent, whatever the other patches added
+    let room_rs = crates.join("zakuro-core").join("src").join("room.rs");
+    let mut room = read_lf(&room_rs)?;
+    if !room.contains("GhostPose {") {
+        let start = room
+            .find("pub enum CoopEvent {")
+            .ok_or("patch BLUEORB_GHOST3D : `enum CoopEvent` introuvable dans room.rs")?;
+        let close = room[start..]
+            .find("\n}")
+            .ok_or("patch BLUEORB_GHOST3D : fin de `enum CoopEvent` introuvable")?
+            + start;
+        room.insert_str(
+            close + 1,
+            "    /// BLUEORB_GHOST3D: pose of the sender's player draws (gender: 0 boy, 1 girl, 255 unknown); empty draws = nothing to show\n    GhostPose { zone: u16, gender: u8, key: bool, draws: Vec<(u32, Vec<(u8, [f32; 4])>)> },\n    GhostMeshReq { to: Mac, id: u64 },\n    GhostMeshChunk { to: Mac, id: u64, index: u16, total: u16, data: Vec<u8> },\n",
+        );
+    }
+    // the wire format changed: an older build must be refused with the clear "update both players" message
+    room = set_room_version(&room);
+    fs::write(&room_rs, room).map_err(|e| e.to_string())?;
+
+    // 3. runtime side
+    fs::write(crates.join("zakuro").join("src").join("coop_ghost.rs"), ZAKURO_COOP_GHOST_RS).map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// 1. Rend la compilation C de `3dsrecomp` incrémentale et masque les fenêtres console cmd sous Windows.
@@ -845,7 +1046,8 @@ pub fn top_aspect_scale() -> f32 {
             && bound.height <= 512
             && (bound.width * 4) <= self.max_image_size
             && (bound.height * 4) <= self.max_image_size
-            && std::env::var_os("BLUEORB_NO_TEX_UPSCALE").is_none();
+            // off unless asked for: the user saw glitched faces with it and none without (cause not found, see TURNFIX.md)
+            && std::env::var_os("BLUEORB_TEX_UPSCALE").is_some();
 
         if can_upscale {
             let hd_key = (Arc::as_ptr(&bound.texels) as *const u8 as usize) | 1usize;
@@ -867,6 +1069,11 @@ pub fn top_aspect_scale() -> f32 {
             src = src.replace(target_fn, hd_fn_and_orig);
             src.push_str(UPSCALE_HELPERS_RS);
         }
+        // an SDK patched by an older version: the upscaler was on by default
+        src = src.replace(
+            "&& std::env::var_os(\"BLUEORB_NO_TEX_UPSCALE\").is_none();",
+            "&& std::env::var_os(\"BLUEORB_TEX_UPSCALE\").is_some();",
+        );
         if !src.contains("crate::top_aspect_scale().to_bits()") {
             src = src.replace(
                 "words.extend([unit.bool_uniforms as u32, unit.entry_point, 0, 0]);",
@@ -1135,7 +1342,7 @@ fn patch_zakuro_frontend_onboarding_console_ui_and_dual_window(zakuro_repo: &Pat
     if build_rs.exists() {
         let src = read_lf(&build_rs).map_err(|e| e.to_string())?;
         if !src.contains("C:/Program Files/LLVM/bin/llvm-rc.exe") {
-            let win_icon_hook = r#"
+            let win_icon_hook = r###"
     // BLUEORB_WIN_ICON
     if windows && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         let manifest_dir = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default());
@@ -1147,7 +1354,37 @@ fn patch_zakuro_frontend_onboarding_console_ui_and_dual_window(zakuro_repo: &Pat
                 let rc_file = out.join("blueorb_icon.rc");
                 let res_file = out.join("blueorb_icon.res");
                 let ico_escaped = ico.display().to_string().replace('\\', "/");
-                let _ = std::fs::write(&rc_file, format!("1 ICON \"{ico_escaped}\"\n"));
+                let rc_contents = format!(r##"1 ICON "{ico_escaped}"
+
+1 VERSIONINFO
+ FILEVERSION 0,2,0,0
+ PRODUCTVERSION 0,2,0,0
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS 0x40004L
+ FILETYPE 0x1L
+ FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "BlueOrb Co-op - Community fork of BlueOrb\0"
+            VALUE "FileVersion", "0.2.0.0\0"
+            VALUE "InternalName", "BlueOrb-Coop\0"
+            VALUE "OriginalFilename", "BlueOrb-Coop.exe\0"
+            VALUE "ProductName", "BlueOrb Co-op\0"
+            VALUE "ProductVersion", "0.2.0\0"
+            VALUE "Comments", "Community fork of BlueOrb\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END
+"##);
+                let _ = std::fs::write(&rc_file, rc_contents);
                 let try_llvm_rc = |bin: &str| {
                     std::process::Command::new(bin)
                         .args(["/FO"])
@@ -1172,7 +1409,7 @@ fn patch_zakuro_frontend_onboarding_console_ui_and_dual_window(zakuro_repo: &Pat
             }
         }
     }
-}"#;
+}"###;
             let insert_at = src
                 .find("\n    // BLUEORB_WIN_ICON")
                 .or_else(|| src.rfind('}'));
@@ -1315,14 +1552,14 @@ fn patch_zakuro_frontend_onboarding_console_ui_and_dual_window(zakuro_repo: &Pat
                 "fn blueorb_true() -> bool { true }\n\nfn or_default<'de, D, T>(deserializer: D)",
             );
         }
-        if !src.contains("coop_follow_leader") {
+        if !src.contains("coop_auto_follow") {
             src = src.replace(
                 "    #[serde(default)]\n    pub coop_avatar_style: u8,\n}",
-                "    #[serde(default)]\n    pub coop_avatar_style: u8,\n    #[serde(default = \"blueorb_true\")]\n    pub coop_follow_leader: bool,\n    #[serde(default = \"blueorb_true\")]\n    pub coop_double_battle: bool,\n    #[serde(default)]\n    pub coop_force_unlock: bool,\n}",
+                "    #[serde(default)]\n    pub coop_avatar_style: u8,\n    #[serde(default)]\n    pub coop_auto_follow: bool,\n    #[serde(default = \"blueorb_true\")]\n    pub coop_double_battle: bool,\n    #[serde(default)]\n    pub coop_force_unlock: bool,\n}",
             );
             src = src.replace(
                 "            coop_avatar_style: 0,\n        }",
-                "            coop_avatar_style: 0,\n            coop_follow_leader: true,\n            coop_double_battle: true,\n            coop_force_unlock: false,\n        }",
+                "            coop_avatar_style: 0,\n            coop_auto_follow: false,\n            coop_double_battle: true,\n            coop_force_unlock: false,\n        }",
             );
         }
         if !src.contains("coop_sync_cutscenes") {
@@ -6623,3 +6860,825 @@ fn blueorb_upscale_4x_mipmapped(width: u32, height: u32, base_texels: &[[u8; 4]]
     }
 }
 "#;
+
+
+/// Audit patches (co-op robustness). Idempotent.
+/// - room.rs: the room server writes to every member while holding the room lock; a frozen member
+///   (full TCP buffer) used to block the whole room. A 3 s write timeout makes the write fail instead,
+///   so the other players keep playing. (`TCP_NODELAY` is already set on both ends: VERIFIED in room.rs.)
+fn patch_audit(zakuro_repo: &Path) -> Result<(), String> {
+    let room_rs = zakuro_repo.join("crates").join("zakuro-core").join("src").join("room.rs");
+    if !room_rs.exists() {
+        return Ok(());
+    }
+    let mut src = read_lf(&room_rs).map_err(|e| e.to_string())?;
+    if src.contains("BLUEORB_AUDIT_WRITE_TIMEOUT_V1") {
+        return Ok(());
+    }
+    let needle = "    let _ = stream.set_nodelay(true);\n    let _ = stream.set_read_timeout(Some(PATIENCE));\n    let Ok(ToRoom::Hello";
+    if src.matches(needle).count() != 1 {
+        return Err("patch BLUEORB_AUDIT_WRITE_TIMEOUT_V1 : ancre introuvable dans room.rs".to_owned());
+    }
+    src = src.replacen(
+        needle,
+        "    let _ = stream.set_nodelay(true);\n    // BLUEORB_AUDIT_WRITE_TIMEOUT_V1\n    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));\n    let _ = stream.set_read_timeout(Some(PATIENCE));\n    let Ok(ToRoom::Hello",
+        1,
+    );
+    fs::write(&room_rs, src).map_err(|e| e.to_string())
+}
+
+/// WARPER: real "follow the leader" zone change. Installs `coop_warp.rs` (guest-call + EventMapChangeTeleport injection)
+/// and runs `coop.drive_warp(&mut game.system)` every frame right after `sample_game` (it needs the whole `System`).
+/// Idempotent.
+fn patch_warp(zakuro_repo: &Path) -> Result<(), String> {
+    let src_dir = zakuro_repo.join("crates").join("zakuro").join("src");
+    fs::write(src_dir.join("coop_warp.rs"), ZAKURO_COOP_WARP_RS).map_err(|e| e.to_string())?;
+    fs::write(src_dir.join("coop_access.rs"), ZAKURO_COOP_ACCESS_RS).map_err(|e| e.to_string())?; // WARPGUARD
+    let lib_rs = src_dir.join("lib.rs");
+    let mut src = read_lf(&lib_rs)?;
+    if !src.contains("BLUEORB_WARP_V1") {
+        let anchor = "        self.coop.sample_game(&mut game.system.memory, self.room.as_ref(), &self.settings);";
+        if !src.contains(anchor) {
+            return Err("patch_warp: sample_game call not found in zakuro lib.rs".to_owned());
+        }
+        src = src.replacen(
+            anchor,
+            &format!("{anchor}\n        self.coop.drive_warp(&mut game.system); // BLUEORB_WARP_V1"),
+            1,
+        );
+        fs::write(&lib_rs, src).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// BATTLE2 : combats sauvages et de dresseurs partagés ; une victoire ne compte que pour ceux qui ont combattu.
+/// 1. `coop_battle.rs` (session, carte « Rejoindre », victoires) et `coop_wild2.rs` (exemplaires normal / chromatique)
+/// 2. `CoopEvent::Battle2` en FIN d'enum dans `room.rs` + VERSION
+/// 3. `lib.rs` : `drive_battle2` après le warper, et l'émulateur de l'hôte est figé pendant la question (8 s au plus). Idempotent.
+fn patch_battle2(zakuro_repo: &Path) -> Result<(), String> {
+    let src_dir = zakuro_repo.join("crates").join("zakuro").join("src");
+    if !src_dir.is_dir() {
+        return Ok(());
+    }
+    fs::write(src_dir.join("coop_battle.rs"), ZAKURO_COOP_BATTLE_RS).map_err(|e| e.to_string())?;
+    fs::write(src_dir.join("coop_wild2.rs"), ZAKURO_COOP_WILD2_RS).map_err(|e| e.to_string())?;
+
+    let room_rs = zakuro_repo.join("crates").join("zakuro-core").join("src").join("room.rs");
+    let mut room = read_lf(&room_rs)?;
+    if !room.contains("    Battle2 {") {
+        let start = room.find("pub enum CoopEvent {").ok_or("patch_battle2 : `enum CoopEvent` introuvable dans room.rs")?;
+        let close = room[start..].find("\n}").ok_or("patch_battle2 : fin de `enum CoopEvent` introuvable")? + start;
+        room.insert_str(
+            close + 1,
+            "    /// BLUEORB_BATTLE2: shared battles (offer / reply / confirm / claims), see coop_battle.rs\n    Battle2 { to: Mac, kind: u8, id: u32, data: Vec<u8> },\n",
+        );
+    }
+    room = set_room_version(&room);
+    fs::write(&room_rs, room).map_err(|e| e.to_string())?;
+
+    let lib_rs = src_dir.join("lib.rs");
+    let mut src = read_lf(&lib_rs)?;
+    if !src.contains("BLUEORB_BATTLE2_V1") {
+        let drive = "        self.coop.drive_warp(&mut game.system); // BLUEORB_WARP_V1";
+        let run = "        let outcome = game.system.run_frame();";
+        for anchor in [drive, run] {
+            if src.matches(anchor).count() != 1 {
+                return Err(format!("patch_battle2 : ancre introuvable (ou multiple) dans lib.rs :\n{anchor}"));
+            }
+        }
+        src = src.replacen(drive, &format!("{drive}\n        self.coop.drive_battle2(&mut game.system, self.room.as_ref()); // BLUEORB_BATTLE2_V1"), 1);
+        src = src.replacen(
+            run,
+            "        // BLUEORB_BATTLE2_V1: the host of a shared battle waits (8 s at most) for a partner's answer\n        let outcome = if self.coop.battle2_frozen() { FrameOutcome::Completed } else { game.system.run_frame() };",
+            1,
+        );
+        fs::write(&lib_rs, src).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// STARTER4 : une quatrième Poké Ball dans le sac du Prof. Seko, avec un Pokémon tiré au sort dans tout le Pokédex National.
+/// Installe `starter4.rs` dans `zakuro-core` et l'appelle au chargement / déchargement des modules du jeu et à chaque
+/// état de l'écran tactile. Idempotent.
+fn patch_starter4(zakuro_repo: &Path) -> Result<(), String> {
+    let src_dir = zakuro_repo.join("crates").join("zakuro-core").join("src");
+    if !src_dir.is_dir() {
+        return Ok(());
+    }
+    fs::write(src_dir.join("starter4.rs"), ZAKURO_STARTER4_RS).map_err(|e| e.to_string())?;
+    let edit = |file: &Path, edits: &[(&str, &str)]| -> Result<(), String> {
+        let mut src = read_lf(file)?;
+        if src.contains("starter4::") || src.contains("mod starter4;") {
+            return Ok(());
+        }
+        for (anchor, replacement) in edits {
+            if src.matches(anchor).count() != 1 {
+                return Err(format!("patch_starter4 : ancre introuvable (ou multiple) dans {} :\n{anchor}", file.display()));
+            }
+            src = src.replacen(anchor, replacement, 1);
+        }
+        fs::write(file, src).map_err(|e| e.to_string())
+    };
+    edit(
+        &src_dir.join("lib.rs"),
+        &[
+            ("pub mod state;\n", "pub mod starter4;\npub mod state;\n"),
+            (
+                "        self.services.hid.input = input;\n",
+                "        starter4::on_touch(&mut self.memory, input.touch); // BLUEORB_STARTER4\n        self.services.hid.input = input;\n",
+            ),
+        ],
+    )?;
+    edit(
+        &src_dir.join("services").join("ldr_ro.rs"),
+        &[
+            (
+                "                    if let (Some(library), Some(module)) = (&mut system.recompiled, system.cro.modules.last()) {\n",
+                "                    // BLUEORB_STARTER4: before the recompiled code is matched against the module\n                    if let Some((name, base)) = system.cro.modules.last().map(|m| (m.name.clone(), m.base)) {\n                        crate::starter4::on_load(system, &name, base);\n                    }\n                    if let (Some(library), Some(module)) = (&mut system.recompiled, system.cro.modules.last()) {\n",
+            ),
+            (
+                "            let module = system.cro.modules.iter().find(|m| m.base == address);\n",
+                "            if let Some(name) = system.cro.modules.iter().find(|m| m.base == address).map(|m| m.name.clone()) {\n                crate::starter4::on_unload(system, &name); // BLUEORB_STARTER4\n            }\n            let module = system.cro.modules.iter().find(|m| m.base == address);\n",
+            ),
+        ],
+    )
+}
+
+/// SKINS : le joueur dessiné avec un modèle `.glb` à lui (dossier `skins`), choisi dans F4. `skin.rs` (zakuro-gpu) lit et anime le
+/// modèle, `coop_skin.rs` gère le dossier et prévient le salon ; `ghost.rs` fait le dessin (voir `patch_ghost3d`, à passer avant).
+fn patch_skin(zakuro_repo: &Path) -> Result<(), String> {
+    let crates = zakuro_repo.join("crates");
+    let gpu_src = crates.join("zakuro-gpu").join("src");
+    if !gpu_src.is_dir() {
+        return Ok(());
+    }
+    fs::write(gpu_src.join("skin.rs"), ZAKURO_SKIN_GPU_RS).map_err(|e| e.to_string())?;
+    fs::write(crates.join("zakuro").join("src").join("coop_skin.rs"), ZAKURO_COOP_SKIN_RS).map_err(|e| e.to_string())?;
+    let edit = |file: &Path, done: &str, edits: &[(&str, &str)]| -> Result<(), String> {
+        let mut src = read_lf(file)?;
+        if src.contains(done) {
+            return Ok(());
+        }
+        for (anchor, replacement) in edits {
+            if src.matches(anchor).count() != 1 {
+                return Err(format!("patch_skin : ancre introuvable (ou multiple) dans {} :\n{anchor}", file.display()));
+            }
+            src = src.replacen(anchor, replacement, 1);
+        }
+        fs::write(file, src).map_err(|e| e.to_string())
+    };
+    edit(
+        &gpu_src.join("lib.rs"),
+        "BLUEORB_SKIN_V1",
+        &[
+            ("pub mod ghost;\n", "pub mod ghost;\npub mod skin;\n"),
+            (
+                "        self.resources.set_pass(if between.is_some() { raster::Pass::Twinned } else { raster::Pass::Real });\n        let vertices = raster::draw(\n            &self.internal,\n            &self.vertex_shader,\n            &self.geometry_shader,\n            &self.fixed_attributes,\n            memory,\n            &mut self.resources,\n            indexed,\n            handed,\n        );\n",
+                "        // BLUEORB_SKIN_V1: the hero's own draws are left out while his player wears a model of his own\n        let hidden = ghost::enabled() && ghost::hides(&self.internal, &self.vertex_shader, memory, indexed);\n        let between = between.filter(|_| !hidden);\n        self.resources.set_pass(if between.is_some() { raster::Pass::Twinned } else { raster::Pass::Real });\n        let vertices = if hidden {\n            0\n        } else {\n            raster::draw(\n                &self.internal,\n                &self.vertex_shader,\n                &self.geometry_shader,\n                &self.fixed_attributes,\n                memory,\n                &mut self.resources,\n                indexed,\n                handed,\n            )\n        };\n",
+            ),
+        ],
+    )?;
+    let settings = crates.join("zakuro").join("src").join("settings.rs");
+    edit(
+        &settings,
+        "    pub skin: String,\n",
+        &[
+            ("    pub coop_social_panel: bool,\n", "    pub coop_social_panel: bool,\n    /// BLUEORB_SKIN_V1: the model of the `skins` folder the player wears, empty for the game's hero\n    #[serde(default)]\n    pub skin: String,\n"),
+            ("            coop_social_panel: true,\n", "            coop_social_panel: true,\n            skin: String::new(),\n"),
+        ],
+    )?;
+    // the event goes at the END of CoopEvent, whatever the other patches added
+    let room_rs = crates.join("zakuro-core").join("src").join("room.rs");
+    let mut room = read_lf(&room_rs)?;
+    if !room.contains("BLUEORB_SKIN_V1") {
+        let start = room.find("pub enum CoopEvent {").ok_or("patch_skin : `enum CoopEvent` introuvable dans room.rs")?;
+        let close = room[start..].find("\n}").ok_or("patch_skin : fin de `enum CoopEvent` introuvable")? + start;
+        room.insert_str(close + 1, "    Skin { id: u64 }, // BLUEORB_SKIN_V1: fingerprint of the sender's model file, 0 for the game's hero\n");
+        room = set_room_version(&room);
+        fs::write(&room_rs, room).map_err(|e| e.to_string())?;
+    }
+    // BLUEORB_SKIN_SHARE_V1: the files of everybody for everybody. The two events of a first draft (whole files pushed) go away
+    let mut room = read_lf(&room_rs)?;
+    for draft in [
+        "\n    SkinReq { to: Mac, id: u64 }, // BLUEORB_SKIN_TRANSFER_V1\n    SkinChunk { to: Mac, id: u64, index: u16, total: u16, data: Vec<u8> },\n",
+        "        CoopEvent::SkinReq { to, .. } => Some(*to),\n",
+        "        CoopEvent::SkinChunk { to, .. } => Some(*to),\n",
+    ] {
+        room = room.replace(draft, "");
+    }
+    if !room.contains("BLUEORB_SKIN_SHARE_V1") {
+        let start = room.find("pub enum CoopEvent {").ok_or("patch_skin : `CoopEvent` introuvable pour le partage")?;
+        let close = room[start..].find("\n}").ok_or("patch_skin : fin de `CoopEvent` introuvable pour le partage")? + start;
+        room.insert_str(
+            close + 1,
+            "    /// BLUEORB_SKIN_SHARE_V1: the sender's model files (SHA-256, size, name), a request for a piece, the piece (empty: no such file)\n    SkinList { to: Mac, page: u8, files: Vec<([u8; 32], u32, String)> },\n    SkinGet { to: Mac, hash: [u8; 32], part: u16 },\n    SkinPart { to: Mac, hash: [u8; 32], part: u16, data: Vec<u8> },\n",
+        );
+    }
+    if let Some(at) = room.find("fn coop_target(") {
+        let pos = room[at..].find("        _ => None,\n").ok_or("patch_skin : bras par défaut de coop_target introuvable")? + at;
+        let arms: String = ["SkinList", "SkinGet", "SkinPart"]
+            .iter()
+            .map(|variant| format!("        CoopEvent::{variant} {{ to, .. }} => Some(*to),\n"))
+            .filter(|arm| !room.contains(arm.as_str()))
+            .collect();
+        room.insert_str(pos, &arms);
+    }
+    fs::write(&room_rs, set_room_version(&room)).map_err(|e| e.to_string())?;
+    edit(
+        &settings,
+        "    pub skin_share: bool,\n",
+        &[
+            ("    pub skin: String,\n", "    pub skin: String,\n    /// BLUEORB_SKIN_SHARE_V1: give the files of the `skins` folder to the room and take those of the others\n    #[serde(default = \"blueorb_true\")]\n    pub skin_share: bool,\n"),
+            ("            skin: String::new(),\n", "            skin: String::new(),\n            skin_share: true,\n"),
+        ],
+    )?;
+    Ok(())
+}
+
+/// DISCORD : invitations « Rejoindre » (Rich Presence IPC + secret de join) et connexion sans redirection de port
+/// (`nat.rs` : UPnP, IPv6, STUN + perçage UDP + tunnel fiable). Installe `nat.rs` + `discord.rs`, la glue de `lib.rs`
+/// (tick Discord, événements, hôte/joiner) et la carte « Discord » en tête de la fenêtre F4 (`coop.rs`). Idempotent.
+fn patch_discord(zakuro_repo: &Path) -> Result<(), String> {
+    let src_dir = zakuro_repo.join("crates").join("zakuro").join("src");
+    fs::write(src_dir.join("nat.rs"), ZAKURO_NAT_RS).map_err(|e| e.to_string())?;
+    fs::write(src_dir.join("discord.rs"), ZAKURO_DISCORD_RS).map_err(|e| e.to_string())?;
+    let apply = |path: &Path, edits: &[(&str, &str)]| -> Result<(), String> {
+        let mut src = read_lf(path)?;
+        if src.contains("BLUEORB_DISCORD_INVITE_V1") {
+            return Ok(());
+        }
+        for (needle, replacement) in edits {
+            if src.matches(needle).count() != 1 {
+                return Err(format!("patch_discord : ancre introuvable (ou multiple) dans {} :\n{needle}", path.display()));
+            }
+            src = src.replacen(needle, replacement, 1);
+        }
+        fs::write(path, src).map_err(|e| e.to_string())
+    };
+    apply(
+        &src_dir.join("lib.rs"),
+        &[
+            ("mod discord;\n", "mod discord;\nmod nat; // BLUEORB_DISCORD_INVITE_V1\n"),
+            ("    discord: discord::DiscordRpcRuntime,\n", "    discord: discord::DiscordRpcRuntime,\n    discord_coop: discord::DiscordCoop,\n"),
+            ("        discord: discord::DiscordRpcRuntime::new(),\n", "        discord: discord::DiscordRpcRuntime::new(),\n        discord_coop: discord::DiscordCoop::default(),\n"),
+            (
+                "        self.menus.discord_state = self.discord.state();\n",
+                "        self.menus.discord_state = self.discord.state();\n        let discord_outcomes = self.discord_coop.tick(\n            &mut self.discord,\n            discord::TickIn {\n                hosting_port: self.room_server.as_ref().map(|srv| srv.port()),\n                members: self.room.as_ref().map_or(1, |r| r.members().len().max(1)),\n                password: &self.menus.room_password,\n                in_room: self.room.is_some(),\n            },\n        );\n        for outcome in discord_outcomes {\n            match outcome {\n                discord::Outcome::HostRoom => self.host_room(),\n                discord::Outcome::LeaveRoom => self.leave_room(),\n                discord::Outcome::JoinAddress { address, password } => {\n                    self.menus.room_password = password;\n                    self.join_room(&address);\n                }\n                discord::Outcome::Toast(text) => self.menus.toast = Some((text, Instant::now())),\n                discord::Outcome::Message(text) => self.menus.message = Some(text),\n            }\n        }\n",
+            ),
+        ],
+    )?;
+    apply(
+        &src_dir.join("coop.rs"),
+        &[
+            (
+                "            ui.add_space(8.0);\n\n            match room {\n                Some(room) => {",
+                "            crate::discord::draw_f4_card(ui, &mut settings.discord_client_id, &mut settings.discord_rpc); // BLUEORB_DISCORD_INVITE_V1\n            ui.add_space(8.0);\n\n            match room {\n                Some(room) => {",
+            ),
+            (
+                "                    ui.columns(2, |cols| {\n                        cols[0].group(|ui| {\n                            ui.label(RichText::new(\"Join by IP:Port\")",
+                "                    ui.collapsing(\"Avancé : IP:Port (sans Discord)\", |ui| {\n                    ui.columns(2, |cols| {\n                        cols[0].group(|ui| {\n                            ui.label(RichText::new(\"Join by IP:Port\")",
+            ),
+            (
+                "                            if ui.button(\"Host Room\").clicked() {\n                                actions.push(Action::HostRoom);\n                            }\n                        });\n                    });",
+                "                            if ui.button(\"Host Room\").clicked() {\n                                actions.push(Action::HostRoom);\n                            }\n                        });\n                    });\n                    });",
+            ),
+        ],
+    )?;
+    Ok(())
+}
+
+/// PVP : « Accepter » lance le combat en liaison du jeu chez les deux joueurs, la couche réseau du module de combat
+/// passant par le salon. Installe `coop_pvp.rs`, ajoute `CoopEvent::Pvp` en FIN d'enum dans `room.rs` et appelle
+/// `coop.drive_pvp(&mut game.system, room)` à chaque frame, juste après `drive_warp`. Idempotent.
+fn patch_pvp(zakuro_repo: &Path) -> Result<(), String> {
+    let src_dir = zakuro_repo.join("crates").join("zakuro").join("src");
+    fs::write(src_dir.join("coop_pvp.rs"), ZAKURO_COOP_PVP_RS).map_err(|e| e.to_string())?;
+
+    let room_rs = zakuro_repo.join("crates").join("zakuro-core").join("src").join("room.rs");
+    let mut src = read_lf(&room_rs)?;
+    if !src.contains("BLUEORB_COOP_ROOM_PVP_V1") {
+        let start = src.find("pub enum CoopEvent {").ok_or("patch_pvp: `enum CoopEvent` not found in room.rs")?;
+        let close = src[start..].find("\n}").ok_or("patch_pvp: end of `enum CoopEvent` not found")? + start;
+        src.insert_str(close + 1, "    Pvp { to: Mac, kind: u8, id: u32, data: Vec<u8> }, // BLUEORB_COOP_ROOM_PVP_V1\n");
+        fs::write(&room_rs, set_room_version(&src)).map_err(|e| e.to_string())?;
+    }
+
+    let lib_rs = src_dir.join("lib.rs");
+    let mut src = read_lf(&lib_rs)?;
+    if !src.contains("BLUEORB_PVPLINK_V1") {
+        let anchor = "        self.coop.drive_warp(&mut game.system); // BLUEORB_WARP_V1";
+        if !src.contains(anchor) {
+            return Err("patch_pvp: drive_warp call not found in zakuro lib.rs".to_owned());
+        }
+        src = src.replacen(
+            anchor,
+            &format!("{anchor}\n        self.coop.drive_pvp(&mut game.system, self.room.as_ref()); // BLUEORB_PVPLINK_V1"),
+            1,
+        );
+        fs::write(&lib_rs, src).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Échange : « Accepter » lance l'échange en liaison du jeu chez les deux joueurs (`coop_trade.rs`). Ajoute
+/// `CoopEvent::LinkTrade` en FIN d'enum dans `room.rs` et appelle `coop.drive_trade` juste après `drive_pvp`. Idempotent.
+fn patch_trade(zakuro_repo: &Path) -> Result<(), String> {
+    let src_dir = zakuro_repo.join("crates").join("zakuro").join("src");
+    // l'ancre d'abord : rien n'est modifié si `patch_pvp` n'est pas passé
+    let lib_rs = src_dir.join("lib.rs");
+    let lib_src = read_lf(&lib_rs)?;
+    let anchor = "        self.coop.drive_pvp(&mut game.system, self.room.as_ref()); // BLUEORB_PVPLINK_V1";
+    if !lib_src.contains(anchor) {
+        return Err("patch_trade: drive_pvp call not found in zakuro lib.rs".to_owned());
+    }
+    fs::write(src_dir.join("coop_trade.rs"), ZAKURO_COOP_TRADE_RS).map_err(|e| e.to_string())?;
+
+    let room_rs = zakuro_repo.join("crates").join("zakuro-core").join("src").join("room.rs");
+    let mut src = read_lf(&room_rs)?;
+    if !src.contains("BLUEORB_COOP_ROOM_TRADE_V1") {
+        let start = src.find("pub enum CoopEvent {").ok_or("patch_trade: `enum CoopEvent` not found in room.rs")?;
+        let close = src[start..].find("\n}").ok_or("patch_trade: end of `enum CoopEvent` not found")? + start;
+        src.insert_str(close + 1, "    LinkTrade { to: Mac, kind: u8, id: u32, data: Vec<u8> }, // BLUEORB_COOP_ROOM_TRADE_V1\n");
+        fs::write(&room_rs, set_room_version(&src)).map_err(|e| e.to_string())?;
+    }
+
+    if !lib_src.contains("BLUEORB_LINKTRADE_V1") {
+        let src = lib_src.replacen(
+            anchor,
+            &format!("{anchor}\n        self.coop.drive_trade(&mut game.system, self.room.as_ref()); // BLUEORB_LINKTRADE_V1"),
+            1,
+        );
+        fs::write(&lib_rs, src).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// FOUR : le co-op passe à 4 joueurs (toi + 3 partenaires). Localisé dans cette seule fonction pour la fusion :
+/// 1. `lib.rs` : le salon hébergé accepte au plus `COOP_MAX_MEMBERS` (4) membres (c'était 16)
+/// 2. `room.rs` : les `CoopEvent` ciblés (`to: Mac`) ne sont plus diffusés qu'à leur destinataire (les morceaux de maillage
+///    de ~130 Ko n'allaient qu'à tout le monde) + test de salon à 4 (5e refusé, ciblage, départ du chef, retour) ; AUCUN nouveau
+///    variant : le protocole (VERSION) ne change pas ; les variants ciblés des autres patchs (Battle2, Pvp, LinkTrade) sont ajoutés à la liste
+/// 3. `zakuro-gpu` : le hook du fantôme dessine N partenaires et mesure son coût (`ghost.rs` est copié par `patch_ghost3d`) ; la
+///    zone d'adresses factices des maillages étrangers passe de 16 à 32 blocs de 1 Mo
+/// Idempotent ; `patch_ghost3d` doit être passé avant (il installe `ghost.rs`, le hook et le module de maillage).
+const COOP_MAX_MEMBERS: usize = 8;
+
+fn patch_four(zakuro_repo: &Path) -> Result<(), String> {
+    let crates = zakuro_repo.join("crates");
+
+    // 1. host room capacity
+    let lib_rs = crates.join("zakuro").join("src").join("lib.rs");
+    let mut lib = read_lf(&lib_rs)?;
+    if !lib.contains("BLUEORB_FOUR_V1") {
+        let needle = "zakuro_core::room::Server::start(self.settings.room_port, &name, &password, 16)";
+        if lib.matches(needle).count() != 1 {
+            return Err("patch FOUR : appel `Server::start(.., 16)` introuvable dans zakuro/src/lib.rs".to_owned());
+        }
+        lib = lib.replacen(
+            needle,
+            &format!("zakuro_core::room::Server::start(self.settings.room_port, &name, &password, {COOP_MAX_MEMBERS} /* BLUEORB_FOUR_V1 */)"),
+            1,
+        );
+        fs::write(&lib_rs, lib).map_err(|e| e.to_string())?;
+    }
+
+    // an SDK patched when the limit was 4
+    let lib = read_lf(&lib_rs)?;
+    let old = "&password, 4 /* BLUEORB_FOUR_V1 */)";
+    if lib.contains(old) {
+        fs::write(&lib_rs, lib.replace(old, &format!("&password, {COOP_MAX_MEMBERS} /* BLUEORB_FOUR_V1 */)"))).map_err(|e| e.to_string())?;
+    }
+
+    // 2. room.rs
+    let room_rs = crates.join("zakuro-core").join("src").join("room.rs");
+    let mut room = read_lf(&room_rs)?;
+    if !room.contains("BLUEORB_FOUR_V1") {
+        let arm = "            ToRoom::Coop(event) => {\n                let cmsg = FromRoom::Coop { from: mac, event };\n                for (member, stream) in &room.taken {\n                    if member.mac != mac {\n";
+        if room.matches(arm).count() != 1 {
+            return Err("patch FOUR : bras `ToRoom::Coop` introuvable dans room.rs".to_owned());
+        }
+        room = room.replacen(
+            arm,
+            "            ToRoom::Coop(event) => {\n                // BLUEORB_FOUR_V1: an event addressed to one member goes to that member only\n                let target = coop_target(&event);\n                let cmsg = FromRoom::Coop { from: mac, event };\n                for (member, stream) in &room.taken {\n                    if member.mac != mac && target.is_none_or(|t| t == member.mac) {\n",
+            1,
+        );
+        let mut targeted = vec![
+            "Request { to, .. }",
+            "RequestReply { to, .. }",
+            "RequestCancel { to, .. }",
+            "TradeOffer { to, .. }",
+            "TradeConfirm { to, .. }",
+            "TradeCancel { to }",
+            "AllyBattle { to, .. }",
+            "GhostMeshReq { to, .. }",
+            "GhostMeshChunk { to, .. }",
+        ];
+        if room.contains("SpectateRequest {") {
+            targeted.push("SpectateRequest { to, .. }");
+        }
+        if room.contains("SpectateFrame {") {
+            targeted.push("SpectateFrame { to, .. }");
+        }
+        let arms: String = targeted.iter().map(|v| format!("        CoopEvent::{v} => Some(*to),\n")).collect();
+        let helper = format!(
+            "\n/// BLUEORB_FOUR_V1: the only member an event is for (None = everybody). Add the variants that carry a `to: Mac` here.\nfn coop_target(event: &CoopEvent) -> Option<Mac> {{\n    match event {{\n{arms}        _ => None,\n    }}\n}}\n"
+        );
+        let at = room
+            .find("/// what the room connection and the console's side share")
+            .ok_or("patch FOUR : repère `struct Shared` introuvable dans room.rs")?;
+        room.insert_str(at, &format!("{}\n", helper.trim_start_matches('\n')));
+        // the test of a room of four
+        let tests_end = room.rfind("\n}").ok_or("patch FOUR : fin du module de tests de room.rs introuvable")?;
+        room.insert_str(tests_end, ROOM_FOUR_TEST);
+        fs::write(&room_rs, room).map_err(|e| e.to_string())?;
+    }
+
+    // 2b. the events with a `to: Mac` that other patches added (Battle2, Pvp, LinkTrade, ...) are routed to their target too.
+    //     Runs on already-patched SDKs as well (the first block above only runs once).
+    let mut room = read_lf(&room_rs)?;
+    if let Some(at) = room.find("fn coop_target(") {
+        let anchor = "        _ => None,\n";
+        let rel = room[at..].find(anchor).ok_or("patch FOUR : bras `_ => None` de coop_target introuvable")? + at;
+        let mut extra = String::new();
+        for v in ["Battle2", "Pvp", "LinkTrade", "Trainer2", "Wild2", "SkinReq", "SkinChunk"] {
+            let has_variant = room.contains(&format!("    {v} {{ to: Mac"));
+            if has_variant && !room.contains(&format!("CoopEvent::{v} {{ to, .. }} => Some(*to)")) {
+                extra.push_str(&format!("        CoopEvent::{v} {{ to, .. }} => Some(*to),\n"));
+            }
+        }
+        if !extra.is_empty() {
+            room.insert_str(rel, &extra);
+            fs::write(&room_rs, room).map_err(|e| e.to_string())?;
+        }
+    }
+
+    // 3. GPU: N partners + measured cost + more fake blocks (already-patched SDKs; fresh ones get it from the sources)
+    let gpu_src = crates.join("zakuro-gpu").join("src");
+    let gpu_lib = gpu_src.join("lib.rs");
+    let mut gl = read_lf(&gpu_lib)?;
+    if gl.contains("BLUEORB_GHOST3D") && !gl.contains("BLUEORB_FOUR_V1") {
+        let old = "            let (classic, foreign) = ghost::on_draw(&self.internal, &self.vertex_shader, &self.fixed_attributes, memory, indexed).split();\n            if let Some(bank) = classic {\n";
+        let new = "            let ghost_started = std::time::Instant::now(); // BLUEORB_FOUR_V1: up to 3 partners, cost measured for the quality governor\n            let (classic, foreign) = ghost::on_draw(&self.internal, &self.vertex_shader, &self.fixed_attributes, memory, indexed).split();\n            for bank in classic {\n";
+        if gl.matches(old).count() != 1 {
+            return Err("patch FOUR : hook du fantôme (Gpu::draw) introuvable ou déjà modifié".to_owned());
+        }
+        gl = gl.replacen(old, new, 1);
+        let tail = "                self.fixed_attributes = saved_fixed;\n            }\n        }\n";
+        if gl.matches(tail).count() != 1 {
+            return Err("patch FOUR : fin du hook du fantôme introuvable".to_owned());
+        }
+        gl = gl.replacen(tail, "                self.fixed_attributes = saved_fixed;\n            }\n            ghost::add_cost(ghost_started.elapsed());\n        }\n", 1);
+        fs::write(&gpu_lib, gl).map_err(|e| e.to_string())?;
+    }
+    let raster_rs = gpu_src.join("raster.rs");
+    let mut raster = read_lf(&raster_rs)?;
+    if raster.contains("BLUEORB_GHOST3D_MESH") && !raster.contains("BLUEORB_FOUR_V1") {
+        for (old, new) in [
+            ("pub const FAKE_END: u32 = 0x1B00_0000;", "pub const FAKE_END: u32 = 0x1C00_0000;"),
+            ("pub const MAX_DRAWS: usize = 16;", "pub const MAX_DRAWS: usize = 32; // BLUEORB_FOUR_V1: room for 2 different foreign models (3 partners)"),
+        ] {
+            if raster.matches(old).count() != 1 {
+                return Err(format!("patch FOUR : `{old}` introuvable dans raster.rs"));
+            }
+            raster = raster.replacen(old, new, 1);
+        }
+        fs::write(&raster_rs, raster).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+const ROOM_FOUR_TEST: &str = r#"
+
+    /// BLUEORB_FOUR_V1: a room of four, a fifth refused, an event for one member reaches only him, the Chef leaves, somebody comes back
+    #[test]
+    fn a_room_of_four_refuses_a_fifth_targets_events_and_survives_the_chef_leaving() {
+        let server = Server::start(0, "four", "", 4).unwrap();
+        let address = format!("127.0.0.1:{}", server.port());
+        let a = Connection::join(&address, "Alice", "").unwrap();
+        let b = Connection::join(&address, "Bob", "").unwrap();
+        let c = Connection::join(&address, "Cleo", "").unwrap();
+        let d = Connection::join(&address, "Dan", "").unwrap();
+        let wait_for = |what: &mut dyn FnMut() -> bool| {
+            for _ in 0..400 {
+                if what() {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            false
+        };
+        assert!(wait_for(&mut || [&a, &b, &c, &d].iter().all(|m| m.members().len() == 4)));
+        match Connection::join(&address, "Eve", "") {
+            Err(why) => assert!(why.contains("full"), "{why}"),
+            Ok(_) => panic!("a fifth member must be refused"),
+        }
+        assert_eq!(server.members().len(), 4);
+        assert!(a.is_leader() || wait_for(&mut || a.is_leader()), "the first one in is the Chef");
+
+        // an event for Cleo reaches Cleo only; a broadcast reaches the three others
+        a.send_coop(CoopEvent::Request { to: c.mac(), id: 7, kind: 0 });
+        let mut got_c = Vec::new();
+        assert!(wait_for(&mut || {
+            got_c.extend(c.drain_coop());
+            !got_c.is_empty()
+        }));
+        assert_eq!(got_c, vec![(a.mac(), CoopEvent::Request { to: c.mac(), id: 7, kind: 0 })]);
+        a.send_coop(CoopEvent::CoopMode(true));
+        let (mut got_b, mut got_d) = (Vec::new(), Vec::new());
+        assert!(wait_for(&mut || {
+            got_b.extend(b.drain_coop());
+            got_d.extend(d.drain_coop());
+            !got_b.is_empty() && !got_d.is_empty()
+        }));
+        // the targeted event did not leak to Bob or Dan: only the broadcast is there
+        assert_eq!(got_b, vec![(a.mac(), CoopEvent::CoopMode(true))]);
+        assert_eq!(got_d, vec![(a.mac(), CoopEvent::CoopMode(true))]);
+
+        // the Chef leaves: another member takes over, the others see three members
+        let alice = a.mac();
+        drop(a);
+        assert!(wait_for(&mut || b.members().len() == 3 && c.members().len() == 3 && d.members().len() == 3));
+        assert!(wait_for(&mut || b.leader().is_some_and(|l| l != alice)));
+        assert_eq!(b.leader(), c.leader());
+        assert_eq!(c.leader(), d.leader());
+        assert_eq!(server.members().len(), 3);
+
+        // somebody comes back (a new address): the room is full again
+        let a2 = Connection::join(&address, "Alice", "").unwrap();
+        assert_ne!(a2.mac(), alice);
+        assert!(wait_for(&mut || [&a2, &b, &c, &d].iter().all(|m| m.members().len() == 4)));
+        assert!(Connection::join(&address, "Eve", "").is_err());
+    }
+"#;
+
+#[cfg(test)]
+mod four_tests {
+    use super::*;
+
+    fn fake_sdk(name: &str, patched_ghost: bool) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("blueorb_four_{name}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        for d in ["zakuro-gpu/src", "zakuro-core/src", "zakuro/src"] {
+            fs::create_dir_all(root.join("crates").join(d)).unwrap();
+        }
+        fs::write(
+            root.join("crates/zakuro/src/lib.rs"),
+            "fn host_room() {\n    match zakuro_core::room::Server::start(self.settings.room_port, &name, &password, 16) {}\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("crates/zakuro-core/src/room.rs"),
+            "pub enum CoopEvent {\n    Request { to: Mac, id: u32, kind: u8 },\n    RequestReply { to: Mac, id: u32, kind: u8, accepted: bool },\n    RequestCancel { to: Mac, id: u32 },\n    TradeOffer { to: Mac, slot: u8, core: Vec<u8>, extra: Vec<u8> },\n    TradeConfirm { to: Mac, mine: u64, theirs: u64 },\n    TradeCancel { to: Mac },\n    AllyBattle { to: Mac, active: bool },\n    GhostMeshReq { to: Mac, id: u64 },\n    GhostMeshChunk { to: Mac, id: u64, index: u16, total: u16, data: Vec<u8> },\n    SpectateFrame { to: Mac, seq: u32 },\n    Battle2 { to: Mac, kind: u8, id: u32, data: Vec<u8> },\n    Pvp { to: Mac, kind: u8, id: u32, data: Vec<u8> },\n    LinkTrade { to: Mac, kind: u8, id: u32, data: Vec<u8> },\n}\n\n/// what the room connection and the console's side share\nstruct Shared {}\nfn seat() {\n        match message {\n            ToRoom::Coop(event) => {\n                let cmsg = FromRoom::Coop { from: mac, event };\n                for (member, stream) in &room.taken {\n                    if member.mac != mac {\n                    }\n                }\n            }\n        }\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n}\n",
+        )
+        .unwrap();
+        let (hook, mesh) = if patched_ghost {
+            (
+                "pub mod backend;\nfn draw() {\n        // BLUEORB_GHOST3D: the co-op partner\n        if ghost::enabled() {\n            let (classic, foreign) = ghost::on_draw(&self.internal, &self.vertex_shader, &self.fixed_attributes, memory, indexed).split();\n            if let Some(bank) = classic {\n            }\n            for fd in foreign {\n                self.fixed_attributes = saved_fixed;\n            }\n        }\n}\n",
+                "// BLUEORB_GHOST3D_MESH\n    pub const FAKE_END: u32 = 0x1B00_0000;\n    pub const MAX_DRAWS: usize = 16;\n",
+            )
+        } else {
+            ("pub mod backend;\n", "fn x() {}\n")
+        };
+        fs::write(root.join("crates/zakuro-gpu/src/lib.rs"), hook).unwrap();
+        fs::write(root.join("crates/zakuro-gpu/src/raster.rs"), mesh).unwrap();
+        root
+    }
+
+    #[test]
+    fn four_patch_is_idempotent_targets_events_and_caps_the_room_at_four() {
+        let root = fake_sdk("idem", true);
+        patch_four(&root).unwrap();
+        patch_four(&root).unwrap();
+        let lib = fs::read_to_string(root.join("crates/zakuro/src/lib.rs")).unwrap();
+        assert!(lib.contains("&password, 8 /* BLUEORB_FOUR_V1 */)"), "{lib}");
+        assert_eq!(lib.matches("BLUEORB_FOUR_V1").count(), 1);
+        let room = fs::read_to_string(root.join("crates/zakuro-core/src/room.rs")).unwrap();
+        assert_eq!(room.matches("fn coop_target").count(), 1);
+        assert_eq!(room.matches("a_room_of_four_refuses_a_fifth").count(), 1);
+        for v in ["Request { to, .. }", "TradeCancel { to }", "GhostMeshChunk { to, .. }", "SpectateFrame { to, .. }"] {
+            assert!(room.contains(&format!("CoopEvent::{v} => Some(*to)")), "{v}");
+        }
+        assert!(!room.contains("SpectateRequest { to"), "only the variants that exist are matched");
+        for v in ["Battle2", "Pvp", "LinkTrade"] {
+            assert_eq!(room.matches(&format!("CoopEvent::{v} {{ to, .. }} => Some(*to)")).count(), 1, "{v}");
+        }
+        assert!(!room.contains("Trainer2 { to"));
+        assert!(room.contains("target.is_none_or(|t| t == member.mac)"));
+        // the test lives inside the tests module
+        assert!(room.find("a_room_of_four").unwrap() > room.find("mod tests").unwrap());
+        let gl = fs::read_to_string(root.join("crates/zakuro-gpu/src/lib.rs")).unwrap();
+        assert!(gl.contains("for bank in classic {") && gl.contains("ghost::add_cost(ghost_started.elapsed());"));
+        let raster = fs::read_to_string(root.join("crates/zakuro-gpu/src/raster.rs")).unwrap();
+        assert!(raster.contains("0x1C00_0000") && raster.contains("MAX_DRAWS: usize = 32"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn four_patch_leaves_a_fresh_sdk_hook_to_the_ghost_patch_and_fails_loudly_on_a_missing_anchor() {
+        let root = fake_sdk("fresh", false);
+        patch_four(&root).unwrap();
+        let gl = fs::read_to_string(root.join("crates/zakuro-gpu/src/lib.rs")).unwrap();
+        assert!(!gl.contains("ghost_started"), "a fresh SDK gets the new hook from patch_ghost3d");
+        fs::write(root.join("crates/zakuro/src/lib.rs"), "fn nothing() {}\n").unwrap();
+        assert!(patch_four(&root).is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod ghost3d_tests {
+    use super::*;
+
+    fn fake_sdk(name: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("blueorb_ghost3d_{name}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        for d in ["zakuro-gpu/src", "zakuro-core/src", "zakuro/src"] {
+            fs::create_dir_all(root.join("crates").join(d)).unwrap();
+        }
+        fs::write(
+            root.join("crates/zakuro-gpu/src/lib.rs"),
+            "pub mod backend;\nfn draw() {\n        self.resources.set_pass(raster::Pass::Real);\n        self.vertices_drawn += vertices as u64;\n}\n",
+        )
+        .unwrap();
+        fs::write(root.join("crates/zakuro-gpu/src/raster.rs"), "fn x() {}\n").unwrap();
+        fs::write(
+            root.join("crates/zakuro-core/src/room.rs"),
+            "const VERSION: u32 = 2;\npub enum CoopEvent {\n    BattleEnd,\n    AllyBattle { to: Mac, active: bool },\n}\nfn x() {}\n",
+        )
+        .unwrap();
+        root
+    }
+
+    #[test]
+    fn ghost3d_patch_is_idempotent_and_complete() {
+        let root = fake_sdk("idem");
+        patch_ghost3d(&root).unwrap();
+        patch_ghost3d(&root).unwrap();
+        let room = fs::read_to_string(root.join("crates/zakuro-core/src/room.rs")).unwrap();
+        assert_eq!(room.matches("GhostPose {").count(), 1);
+        assert!(room.contains(&format!("const VERSION: u32 = {ROOM_PROTOCOL_VERSION};")));
+        // the variant is inside the enum, after the other ones
+        assert!(room.find("GhostPose {").unwrap() > room.find("AllyBattle").unwrap());
+        assert!(room.find("GhostPose {").unwrap() < room.find("fn x()").unwrap());
+        let lib = fs::read_to_string(root.join("crates/zakuro-gpu/src/lib.rs")).unwrap();
+        assert_eq!(lib.matches("pub mod ghost;").count(), 1);
+        assert_eq!(lib.matches("ghost::on_draw").count(), 1);
+        assert!(root.join("crates/zakuro-gpu/src/ghost.rs").exists());
+        let raster = fs::read_to_string(root.join("crates/zakuro-gpu/src/raster.rs")).unwrap();
+        assert_eq!(raster.matches("BLUEORB_GHOST3D_MESH").count(), 1, "appended once, not again on the second run");
+        assert!(root.join("crates/zakuro/src/coop_ghost.rs").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pvp_patch_is_idempotent_and_adds_the_event_at_the_end() {
+        let root = fake_sdk("pvp");
+        let lib = root.join("crates/zakuro/src/lib.rs");
+        fs::write(&lib, "fn f() {\n        self.coop.drive_warp(&mut game.system); // BLUEORB_WARP_V1\n}\n").unwrap();
+        patch_pvp(&root).unwrap();
+        patch_pvp(&root).unwrap();
+        let room = fs::read_to_string(root.join("crates/zakuro-core/src/room.rs")).unwrap();
+        assert_eq!(room.matches("Pvp {").count(), 1);
+        assert!(room.contains(&format!("const VERSION: u32 = {ROOM_PROTOCOL_VERSION};")));
+        assert!(room.find("Pvp {").unwrap() > room.find("AllyBattle").unwrap());
+        assert!(room.find("Pvp {").unwrap() < room.find("fn x()").unwrap());
+        assert_eq!(fs::read_to_string(&lib).unwrap().matches("drive_pvp").count(), 1);
+        assert!(root.join("crates/zakuro/src/coop_pvp.rs").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn trade_patch_is_idempotent_and_adds_the_event_after_the_pvp_one() {
+        let root = fake_sdk("trade");
+        let lib = root.join("crates/zakuro/src/lib.rs");
+        fs::write(&lib, "fn f() {\n        self.coop.drive_warp(&mut game.system); // BLUEORB_WARP_V1\n}\n").unwrap();
+        assert!(patch_trade(&root).is_err(), "needs patch_pvp first");
+        patch_pvp(&root).unwrap();
+        patch_trade(&root).unwrap();
+        patch_trade(&root).unwrap();
+        patch_pvp(&root).unwrap();
+        let room = fs::read_to_string(root.join("crates/zakuro-core/src/room.rs")).unwrap();
+        assert_eq!(room.matches("LinkTrade {").count(), 1);
+        assert!(room.contains(&format!("const VERSION: u32 = {ROOM_PROTOCOL_VERSION};")));
+        assert!(room.find("LinkTrade {").unwrap() > room.find("Pvp {").unwrap());
+        assert!(room.find("LinkTrade {").unwrap() < room.find("fn x()").unwrap());
+        assert_eq!(fs::read_to_string(&lib).unwrap().matches("drive_trade").count(), 1);
+        assert!(root.join("crates/zakuro/src/coop_trade.rs").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ghost3d_patch_fails_loudly_when_an_anchor_is_missing() {
+        let root = fake_sdk("miss");
+        fs::write(root.join("crates/zakuro-gpu/src/lib.rs"), "pub mod backend;\n").unwrap();
+        assert!(patch_ghost3d(&root).is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod discord_tests {
+    use super::*;
+
+    fn fake_sdk(name: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("blueorb_discord_{name}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let src = root.join("crates/zakuro/src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(
+            src.join("lib.rs"),
+            "mod discord;\nstruct A {\n    discord: discord::DiscordRpcRuntime,\n}\nfn n() {\n        discord: discord::DiscordRpcRuntime::new(),\n}\nfn t() {\n        self.menus.discord_state = self.discord.state();\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            src.join("coop.rs"),
+            "fn w() {\n            ui.add_space(8.0);\n\n            match room {\n                Some(room) => {}\n                    ui.columns(2, |cols| {\n                        cols[0].group(|ui| {\n                            ui.label(RichText::new(\"Join by IP:Port\").size(13.0));\n                            if ui.button(\"Host Room\").clicked() {\n                                actions.push(Action::HostRoom);\n                            }\n                        });\n                    });\n}\n",
+        )
+        .unwrap();
+        root
+    }
+
+    #[test]
+    fn discord_patch_is_idempotent_and_complete() {
+        let root = fake_sdk("idem");
+        patch_discord(&root).unwrap();
+        patch_discord(&root).unwrap();
+        let src = root.join("crates/zakuro/src");
+        let lib = fs::read_to_string(src.join("lib.rs")).unwrap();
+        assert_eq!(lib.matches("mod nat;").count(), 1);
+        assert_eq!(lib.matches("discord_coop: discord::DiscordCoop,").count(), 1);
+        assert_eq!(lib.matches("self.discord_coop.tick(").count(), 1);
+        let coop = fs::read_to_string(src.join("coop.rs")).unwrap();
+        assert_eq!(coop.matches("draw_f4_card").count(), 1);
+        assert_eq!(coop.matches("ui.collapsing(\"Avancé").count(), 1);
+        assert!(src.join("nat.rs").exists() && src.join("discord.rs").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn discord_patch_fails_loudly_when_an_anchor_is_missing() {
+        let root = fake_sdk("miss");
+        fs::write(root.join("crates/zakuro/src/lib.rs"), "mod discord;\n").unwrap();
+        assert!(patch_discord(&root).is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Applique le patch à un SDK de travail : `BLUEORB_PATCH_TARGET=<sdk> cargo test apply_discord_to_target -- --ignored`
+    #[test]
+    #[ignore]
+    fn apply_discord_to_target() {
+        let target = std::env::var("BLUEORB_PATCH_TARGET").expect("BLUEORB_PATCH_TARGET");
+        patch_discord(Path::new(&target)).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod battle2_tests {
+    use super::*;
+
+    fn fake_sdk(name: &str, lib: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("blueorb_battle2_{name}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        for d in ["zakuro-core/src", "zakuro/src"] {
+            fs::create_dir_all(root.join("crates").join(d)).unwrap();
+        }
+        fs::write(root.join("crates/zakuro-core/src/room.rs"), "const VERSION: u32 = 4;\npub enum CoopEvent {\n    Hello,\n    Bye,\n}\n").unwrap();
+        fs::write(root.join("crates/zakuro/src/lib.rs"), lib).unwrap();
+        root
+    }
+
+    #[test]
+    fn battle2_patch_is_idempotent_and_adds_the_event_at_the_end() {
+        let root = fake_sdk(
+            "idem",
+            "fn tick() {\n        let outcome = game.system.run_frame();\n        self.coop.drive_warp(&mut game.system); // BLUEORB_WARP_V1\n}\n",
+        );
+        patch_battle2(&root).unwrap();
+        patch_battle2(&root).unwrap();
+        let room = fs::read_to_string(root.join("crates/zakuro-core/src/room.rs")).unwrap();
+        assert_eq!(room.matches("    Battle2 {").count(), 1);
+        assert!(room.find("Battle2 {").unwrap() > room.find("Bye,").unwrap());
+        assert!(room.contains(&format!("const VERSION: u32 = {ROOM_PROTOCOL_VERSION};")));
+        let lib = fs::read_to_string(root.join("crates/zakuro/src/lib.rs")).unwrap();
+        assert_eq!(lib.matches("drive_battle2").count(), 1);
+        assert_eq!(lib.matches("battle2_frozen").count(), 1);
+        assert!(root.join("crates/zakuro/src/coop_battle.rs").exists() && root.join("crates/zakuro/src/coop_wild2.rs").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn battle2_patch_fails_loudly_without_the_warp_hook() {
+        let root = fake_sdk("nowarp", "fn tick() {\n        let outcome = game.system.run_frame();\n}\n");
+        assert!(patch_battle2(&root).is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Applique TOUS les patchs à un SDK de travail neuf : `BLUEORB_PATCH_TARGET=<zakuro> BLUEORB_PATCH_RECOMP=<3dsrecomp> cargo test apply_all_to_target -- --ignored`
+    #[test]
+    #[ignore]
+    fn apply_all_to_target() {
+        let target = std::env::var("BLUEORB_PATCH_TARGET").expect("BLUEORB_PATCH_TARGET");
+        let recomp = std::env::var("BLUEORB_PATCH_RECOMP").expect("BLUEORB_PATCH_RECOMP");
+        apply_sdk_enhancements(Path::new(&recomp), Path::new(&target)).unwrap();
+    }
+}
